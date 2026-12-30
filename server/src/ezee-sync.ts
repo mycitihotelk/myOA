@@ -265,11 +265,11 @@ export async function ingestEzeeSnapshot(
   const businessDate = /^\d{4}-\d{2}-\d{2}$/.test(String(payload.businessDate ?? payload.payload?.businessDate)) ? String(payload.businessDate ?? payload.payload?.businessDate) : kl.date;
   const existingRooms = await db.all<LocalRoom>(
     `SELECT r.room_number, r.room_type, r.occupancy_status, r.cleanliness_status, r.inspection_status, r.block_status, r.maintenance_status, r.ezee_room_id, r.is_blocked, r.pms_blocked_by, r.pms_blocked_at, r.pms_block_reason,
-       (SELECT t.status FROM housekeeping_tasks t WHERE t.room_number = r.room_number ORDER BY t.updated_at DESC, t.created_at DESC LIMIT 1) AS task_status
-     FROM rooms r`,
+       (SELECT t.status FROM housekeeping_tasks t WHERE t.room_number = r.room_number AND t.tenant_id = r.tenant_id ORDER BY t.updated_at DESC, t.created_at DESC LIMIT 1) AS task_status
+     FROM rooms r WHERE r.tenant_id = 'myciti'`,
   );
   const byRoom = new Map(existingRooms.map((r) => [r.room_number, r]));
-  const prevStates = new Map((await db.all<PmsState>("SELECT * FROM pms_room_state")).map((p) => [p.room_number, p]));
+  const prevStates = new Map((await db.all<PmsState>("SELECT * FROM pms_room_state WHERE tenant_id = 'myciti'")).map((p) => [p.room_number, p]));
 
   let matched = 0;
   let mappedCount = 0;
@@ -445,7 +445,7 @@ export async function ingestEzeeSnapshot(
          pms_block_reason = json_extract(u.j, '$.br'),
          version = version + 1,
          updated_at = ?
-       FROM u WHERE rooms.room_number = json_extract(u.j, '$.n')`,
+       FROM u WHERE rooms.room_number = json_extract(u.j, '$.n') AND rooms.tenant_id = 'myciti'`,
       params: [JSON.stringify(changedRoomUpdates), nowIso],
     });
   }
@@ -457,8 +457,8 @@ export async function ingestEzeeSnapshot(
   if (changedStates.length) {
     const cols = ["room_number", ...stateCols];
     writes.push({
-      sql: `INSERT OR REPLACE INTO pms_room_state (${cols.join(", ")}, updated_at)
-       SELECT ${cols.map((c) => "json_extract(value, '$." + c + "')").join(", ")}, ? FROM json_each(?)`,
+      sql: `INSERT OR REPLACE INTO pms_room_state (${cols.join(", ")}, tenant_id, updated_at)
+       SELECT ${cols.map((c) => "json_extract(value, '$." + c + "')").join(", ")}, 'myciti', ? FROM json_each(?)`,
       params: [nowIso, JSON.stringify(changedStates)],
     });
   }
@@ -466,7 +466,7 @@ export async function ingestEzeeSnapshot(
   if (resolvedBlocks.length) {
     const pending = await db.first<{ n: number }>(
       `SELECT COUNT(*) AS n FROM room_block_requests
-       WHERE status = 'requested' AND EXISTS (
+       WHERE tenant_id = 'myciti' AND status = 'requested' AND EXISTS (
          SELECT 1 FROM json_each(?) WHERE json_extract(value, '$.n') = room_block_requests.room_number AND json_extract(value, '$.a') = room_block_requests.action
        )`,
       [JSON.stringify(resolvedBlocks)],
@@ -474,7 +474,7 @@ export async function ingestEzeeSnapshot(
     if (pending?.n) {
       writes.push({
         sql: `UPDATE room_block_requests SET status = 'done_in_pms', resolved_at = ?
-       WHERE status = 'requested' AND EXISTS (
+       WHERE tenant_id = 'myciti' AND status = 'requested' AND EXISTS (
          SELECT 1 FROM json_each(?) WHERE json_extract(value, '$.n') = room_block_requests.room_number AND json_extract(value, '$.a') = room_block_requests.action
        )`,
         params: [nowIso, JSON.stringify(resolvedBlocks)],
@@ -789,7 +789,7 @@ export async function getOccupancyForecast(
       "SELECT * FROM occupancy_forecast WHERE forecast_date >= ? AND forecast_date <= ? ORDER BY forecast_date",
       [today, endDate],
     ),
-    db.first<{ n: number }>("SELECT COUNT(*) AS n FROM rooms"),
+    db.first<{ n: number }>("SELECT COUNT(*) AS n FROM rooms WHERE tenant_id = 'myciti'"),
   ]);
   const activeRoomsCount = Number(roomCountRow?.n ?? 0);
 
@@ -922,7 +922,7 @@ export async function reconcilePendingCheckoutEvents(
   const pendingEvents = await db.all<{ id: string; room_number: string; reason: string }>(
     `SELECT e.id, e.room_number, e.reason
      FROM pms_checkout_events e
-     JOIN rooms r ON r.room_number = e.room_number
+     JOIN rooms r ON r.room_number = e.room_number AND r.tenant_id = 'myciti'
      WHERE e.status = 'pending'
        AND r.block_status NOT IN ('ooo', 'oos')
        AND r.occupancy_status NOT IN ('occupied', 'stayover', 'due_out')`,
@@ -932,14 +932,15 @@ export async function reconcilePendingCheckoutEvents(
   const orphanedDirty = await db.all<{ room_number: string }>(
     `SELECT r.room_number
      FROM rooms r
-     JOIN pms_room_state p ON p.room_number = r.room_number
-     WHERE r.cleanliness_status = 'dirty'
+     JOIN pms_room_state p ON p.room_number = r.room_number AND p.tenant_id = r.tenant_id
+     WHERE r.tenant_id = 'myciti'
+       AND r.cleanliness_status = 'dirty'
        AND r.block_status NOT IN ('ooo', 'oos')
        AND r.occupancy_status NOT IN ('occupied', 'stayover', 'due_out')
        AND p.departed_key != ''
        AND NOT EXISTS (
          SELECT 1 FROM housekeeping_tasks t
-         WHERE t.room_number = r.room_number AND t.status IN ('queued','claimed','in_progress','completed','redo')
+         WHERE t.room_number = r.room_number AND t.tenant_id = r.tenant_id AND t.status IN ('queued','claimed','in_progress','completed','redo')
        )`,
   );
 

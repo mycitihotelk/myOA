@@ -1,5 +1,6 @@
 import { appendAuditLog } from "./audit-log.ts";
 import { ApiError, klParts, maskIdLast4, type SqlDatabase } from "./db.ts";
+import { defaultOpsScope, omitTenantId, omitTenantIdRows, opsEventKey, publishOpsEvent, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
 import { assertCanMutateMaintenanceInventory, canAccessDepartment, canViewMaintenanceTeamTools, canViewFullGuestId, hasAssignableRole, hasDeptHod, hasRole, isAdminLike, isHkCleaningStaff } from "./rbac.ts";
 import { resolveEffectiveDay, type RosterRow, type ShiftRow } from "./rosters.ts";
 import { loadHolidayMap } from "./holidays.ts";
@@ -15,8 +16,9 @@ const VALID_MAINTENANCE = new Set(["ok", "open_fault", "blocked"]);
 // 135 Rooms & Housekeeping / Guest Requests / Maintenance Tickets
 // ============================================================================
 
-export async function listRooms(db: SqlDatabase, floor?: number) {
-  const sql = `SELECT r.*,
+export async function listRooms(db: SqlDatabase, floor?: number, scope: OpsTenantScope = defaultOpsScope()) {
+  const sql = sqlFromScope(db, scope);
+  const query = `SELECT r.*,
     t.id AS task_id,
     t.task_type AS task_type,
     t.status AS task_status,
@@ -38,19 +40,19 @@ export async function listRooms(db: SqlDatabase, floor?: number) {
     json_extract(p.details_json, '$.guest.folioNo') AS pms_folio_no,
     json_extract(p.details_json, '$.cleanliness') AS pms_cleanliness
   FROM rooms r
-  LEFT JOIN pms_room_state p ON p.room_number = r.room_number
+  LEFT JOIN pms_room_state p ON p.room_number = r.room_number AND p.tenant_id = r.tenant_id
   LEFT JOIN housekeeping_tasks t ON t.id = (
     SELECT ht.id FROM housekeeping_tasks ht
-    WHERE ht.room_number = r.room_number
+    WHERE ht.room_number = r.room_number AND ht.tenant_id = r.tenant_id
     ORDER BY ht.updated_at DESC, ht.created_at DESC
     LIMIT 1
   )
   LEFT JOIN users u ON u.uid = t.claimed_by
   LEFT JOIN users iu ON iu.uid = t.inspected_by`;
-  if (floor !== undefined) {
-    return db.all(sql + " WHERE r.floor = ? ORDER BY r.room_number ASC", [floor]);
-  }
-  return db.all(sql + " ORDER BY r.floor ASC, r.room_number ASC");
+  const rows = floor !== undefined
+    ? await sql.query<Record<string, unknown>>(query + " WHERE r.tenant_id = ? AND r.floor = ? ORDER BY r.room_number ASC", [scope.tenantId, floor])
+    : await sql.query<Record<string, unknown>>(query + " WHERE r.tenant_id = ? ORDER BY r.floor ASC, r.room_number ASC", [scope.tenantId]);
+  return omitTenantIdRows(rows);
 }
 
 export function canManageHousekeepingDispatch(actor: SessionUser): boolean {
@@ -140,6 +142,7 @@ export async function assignOrUpdateRoomTask(
     expectedMinutes?: number;
   },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   const action = input.action ?? "assign";
   const VALID_HK_ACTIONS = new Set(["assign", "start", "complete", "inspect"]);
@@ -171,7 +174,8 @@ export async function assignOrUpdateRoomTask(
     }
   }
 
-  const room = await db.first<Record<string, unknown>>("SELECT * FROM rooms WHERE room_number = ?", [roomNumber]);
+  const sql = sqlFromScope(db, scope);
+  const room = await sql.queryOne<Record<string, unknown>>("SELECT * FROM rooms WHERE room_number = ? AND tenant_id = ?", [roomNumber, scope.tenantId]);
   if (!room) throw new ApiError(404, "ROOM_NOT_FOUND", `Room ${roomNumber} not found.`);
 
   let resolvedUid: string | null | undefined = input.assigneeUid;
@@ -179,7 +183,7 @@ export async function assignOrUpdateRoomTask(
     if (!input.assigneeName || input.assigneeName === "Unassigned") {
       resolvedUid = null;
     } else {
-      const matched = await db.first<{ uid: string }>(
+      const matched = await sql.queryOne<{ uid: string }>(
         "SELECT uid FROM users WHERE active = 1 AND (lower(name) = lower(?) OR uid = ?) LIMIT 1",
         [input.assigneeName.trim(), input.assigneeName.trim()],
       );
@@ -189,7 +193,7 @@ export async function assignOrUpdateRoomTask(
       resolvedUid = matched.uid;
     }
   } else if (typeof resolvedUid === "string" && resolvedUid.trim()) {
-    const matched = await db.first<{ uid: string }>("SELECT uid FROM users WHERE uid = ? AND active = 1", [resolvedUid.trim()]);
+    const matched = await sql.queryOne<{ uid: string }>("SELECT uid FROM users WHERE uid = ? AND active = 1", [resolvedUid.trim()]);
     if (!matched) {
       throw new ApiError(404, "USER_NOT_FOUND", "Target assignee user not found.");
     }
@@ -197,27 +201,28 @@ export async function assignOrUpdateRoomTask(
   }
 
   if (resolvedUid && (action === "assign" || action === "start")) {
-    const assignee = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [resolvedUid]);
+    const assignee = await sql.queryOne<UserRecord>("SELECT * FROM users WHERE uid = ?", [resolvedUid]);
     if (!assignee || !isHkCleaningStaff(assignee)) {
       throw new ApiError(400, "NOT_HK_CLEANING_STAFF", "Rooms can only be assigned to Housekeeping cleaning staff, not managers or other roles.");
     }
   }
 
   const nowIso = now.toISOString();
-  let task = await db.first<Record<string, unknown>>(
-    "SELECT * FROM housekeeping_tasks WHERE room_number = ? ORDER BY updated_at DESC, created_at DESC LIMIT 1",
-    [roomNumber],
+  let task = await sql.queryOne<Record<string, unknown>>(
+    "SELECT * FROM housekeeping_tasks WHERE room_number = ? AND tenant_id = ? ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+    [roomNumber, scope.tenantId],
   );
 
   if (!task || (["inspected", "dnd", "refused"].includes(String(task.status)) && (action === "assign" || action === "start"))) {
     const newId = crypto.randomUUID();
     const tType = input.taskType ?? (String(room.occupancy_status) === "stayover" ? "stayover" : "checkout");
-    await db.run(
-      `INSERT INTO housekeeping_tasks (id, room_number, task_type, status, claimed_by, claimed_at, version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-      [newId, roomNumber, tType, resolvedUid ? "claimed" : "queued", resolvedUid ?? null, resolvedUid ? nowIso : null, nowIso, nowIso],
+    const inserted = await sql.execute(
+      `INSERT INTO housekeeping_tasks (id, tenant_id, room_number, task_type, status, claimed_by, claimed_at, version, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      [newId, scope.tenantId, roomNumber, tType, resolvedUid ? "claimed" : "queued", resolvedUid ?? null, resolvedUid ? nowIso : null, nowIso, nowIso],
     );
-    task = await db.first<Record<string, unknown>>("SELECT * FROM housekeeping_tasks WHERE id = ?", [newId]);
+    if (inserted.changes !== 1) throw new Error("Failed to insert housekeeping_tasks row");
+    task = await sql.queryOne<Record<string, unknown>>("SELECT * FROM housekeeping_tasks WHERE id = ? AND tenant_id = ?", [newId, scope.tenantId]);
   }
 
   const taskId = String(task!.id);
@@ -232,12 +237,13 @@ export async function assignOrUpdateRoomTask(
       currentClaimedBy
         ? (String(task!.status) === "in_progress" ? "in_progress" : "claimed")
         : "queued";
-    await db.run(
+    const assigned = await sql.execute(
       `UPDATE housekeeping_tasks
        SET claimed_by = ?, claimed_at = ?, status = ?, version = version + 1, updated_at = ?
-       WHERE id = ?`,
-      [currentClaimedBy ?? null, currentClaimedBy ? nowIso : null, nextStatus, nowIso, taskId],
+       WHERE id = ? AND tenant_id = ?`,
+      [currentClaimedBy ?? null, currentClaimedBy ? nowIso : null, nextStatus, nowIso, taskId, scope.tenantId],
     );
+    if (assigned.changes !== 1) throw new ApiError(409, "CONCURRENT_MODIFICATION", "Housekeeping task was modified concurrently. Please refresh.");
   } else if (action === "start") {
     const roomType = String(room.room_type || "Standard");
     const defaultMin = roomType === "Family" || roomType === "Suite" ? 40 : roomType === "Deluxe" ? 35 : 30;
@@ -248,46 +254,52 @@ export async function assignOrUpdateRoomTask(
       throw new ApiError(409, "TASK_ALREADY_CLAIMED", "This room is assigned to another attendant.");
     }
     const cleanerUid = currentClaimedBy ?? actor.uid;
-    const cleaner = cleanerUid === actor.uid ? actor : await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [cleanerUid]);
+    const cleaner = cleanerUid === actor.uid ? actor : await sql.queryOne<UserRecord>("SELECT * FROM users WHERE uid = ?", [cleanerUid]);
     if (!cleaner || !isHkCleaningStaff(cleaner)) {
       throw new ApiError(400, "NOT_HK_CLEANING_STAFF", "Assign this room to a Housekeeping cleaning attendant before starting.");
     }
-    await db.run(
+    const started = await sql.execute(
       `UPDATE housekeeping_tasks
        SET claimed_by = ?, claimed_at = COALESCE(claimed_at, ?), status = 'in_progress',
            started_at = ?, expected_finish_at = ?, version = version + 1, updated_at = ?
-       WHERE id = ?`,
-      [cleanerUid, nowIso, startedAt, expectedFinishAt, nowIso, taskId],
+       WHERE id = ? AND tenant_id = ?`,
+      [cleanerUid, nowIso, startedAt, expectedFinishAt, nowIso, taskId, scope.tenantId],
     );
-    await db.run(
-      `UPDATE rooms SET cleanliness_status = 'in_progress', version = version + 1, updated_at = ? WHERE room_number = ?`,
-      [nowIso, roomNumber],
+    if (started.changes !== 1) throw new ApiError(409, "CONCURRENT_MODIFICATION", "Housekeeping task was modified concurrently. Please refresh.");
+    const roomStarted = await sql.execute(
+      `UPDATE rooms SET cleanliness_status = 'in_progress', version = version + 1, updated_at = ? WHERE room_number = ? AND tenant_id = ?`,
+      [nowIso, roomNumber, scope.tenantId],
     );
+    if (roomStarted.changes !== 1) throw new Error("Failed to mark room in_progress");
   } else if (action === "complete") {
     if (!isDispatcher && persistedClaimedBy && persistedClaimedBy !== actor.uid) {
       throw new ApiError(403, "FORBIDDEN_ASSIGNEE", "Cannot complete a room assigned to another attendant.");
     }
-    await db.run(
+    const completed = await sql.execute(
       `UPDATE housekeeping_tasks
        SET status = 'completed', completed_at = ?, version = version + 1, updated_at = ?
-       WHERE id = ?`,
-      [nowIso, nowIso, taskId],
+       WHERE id = ? AND tenant_id = ?`,
+      [nowIso, nowIso, taskId, scope.tenantId],
     );
-    await db.run(
-      `UPDATE rooms SET cleanliness_status = 'clean', inspection_status = 'pending', version = version + 1, updated_at = ? WHERE room_number = ?`,
-      [nowIso, roomNumber],
+    if (completed.changes !== 1) throw new ApiError(409, "CONCURRENT_MODIFICATION", "Housekeeping task was modified concurrently. Please refresh.");
+    const roomClean = await sql.execute(
+      `UPDATE rooms SET cleanliness_status = 'clean', inspection_status = 'pending', version = version + 1, updated_at = ? WHERE room_number = ? AND tenant_id = ?`,
+      [nowIso, roomNumber, scope.tenantId],
     );
+    if (roomClean.changes !== 1) throw new Error("Failed to mark room clean after completion");
   } else if (action === "inspect") {
-    await db.run(
+    const inspected = await sql.execute(
       `UPDATE housekeeping_tasks
        SET status = 'inspected', inspected_by = ?, inspected_at = ?, version = version + 1, updated_at = ?
-       WHERE id = ?`,
-      [actor.uid, nowIso, nowIso, taskId],
+       WHERE id = ? AND tenant_id = ?`,
+      [actor.uid, nowIso, nowIso, taskId, scope.tenantId],
     );
-    await db.run(
-      `UPDATE rooms SET cleanliness_status = 'clean', inspection_status = 'inspected', version = version + 1, updated_at = ? WHERE room_number = ?`,
-      [nowIso, roomNumber],
+    if (inspected.changes !== 1) throw new ApiError(409, "CONCURRENT_MODIFICATION", "Housekeeping task was modified concurrently. Please refresh.");
+    const roomInspected = await sql.execute(
+      `UPDATE rooms SET cleanliness_status = 'clean', inspection_status = 'inspected', version = version + 1, updated_at = ? WHERE room_number = ? AND tenant_id = ?`,
+      [nowIso, roomNumber, scope.tenantId],
     );
+    if (roomInspected.changes !== 1) throw new Error("Failed to mark room inspected");
   }
 
   await appendAuditLog(db, {
@@ -300,15 +312,46 @@ export async function assignOrUpdateRoomTask(
     at: nowIso,
   });
 
-  const updatedTask = await db.first(
+  const updatedTaskRow = await sql.queryOne<Record<string, unknown>>(
     `SELECT t.*, u.name AS assigned_to_name, u.nickname AS assigned_to_nickname
      FROM housekeeping_tasks t
      LEFT JOIN users u ON u.uid = t.claimed_by
-     WHERE t.id = ?`,
-    [taskId],
+     WHERE t.id = ? AND t.tenant_id = ?`,
+    [taskId, scope.tenantId],
   );
-  const updatedRooms = await listRooms(db, Number(room.floor));
-  const updatedRoom = updatedRooms.find((r: any) => String(r.room_number) === roomNumber) ?? null;
+  if (!updatedTaskRow) throw new Error("Failed to read updated housekeeping_tasks row");
+  const updatedTask = omitTenantId(updatedTaskRow);
+  const updatedRooms = await listRooms(db, Number(room.floor), scope);
+  const updatedRoom = updatedRooms.find((r: Record<string, unknown>) => String(r.room_number) === roomNumber) ?? null;
+
+  if (action === "assign" && currentClaimedBy) {
+    await publishOpsEvent(scope, {
+      topic: "room.assigned",
+      idempotencyKey: opsEventKey("room.assigned", scope.tenantId, taskId, String(updatedTask.version ?? "")),
+      occurredAt: nowIso,
+      actorId: actor.uid,
+      payload: { roomNumber, taskId, assigneeUid: currentClaimedBy, action },
+    });
+  } else if (action === "start") {
+    await publishOpsEvent(scope, {
+      topic: "cleaning.started",
+      idempotencyKey: opsEventKey("cleaning.started", scope.tenantId, taskId, String(updatedTask.version ?? "")),
+      occurredAt: nowIso,
+      actorId: actor.uid,
+      payload: { roomNumber, taskId, assigneeUid: updatedTask.claimed_by ?? actor.uid },
+    });
+  } else if (action === "complete") {
+    await publishOpsEvent(scope, {
+      topic: "cleaning.finished",
+      idempotencyKey: opsEventKey("cleaning.finished", scope.tenantId, taskId, String(updatedTask.version ?? "")),
+      occurredAt: nowIso,
+      actorId: actor.uid,
+      payload: { roomNumber, taskId },
+    });
+  } else if (action === "assign" && !currentClaimedBy) {
+    console.error("ops_event_bus.publish_skipped", "room.assigned", taskId, "assign left room unassigned");
+  }
+
   return { task: updatedTask, room: updatedRoom };
 }
 
@@ -401,8 +444,10 @@ export async function updateRoomStatus(
     maintenanceStatus?: string;
   },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
-  const existing = await db.first<Record<string, unknown>>("SELECT * FROM rooms WHERE room_number = ?", [roomNumber]);
+  const sql = sqlFromScope(db, scope);
+  const existing = await sql.queryOne<Record<string, unknown>>("SELECT * FROM rooms WHERE room_number = ? AND tenant_id = ?", [roomNumber, scope.tenantId]);
   if (!existing) throw new ApiError(404, "ROOM_NOT_FOUND", `Room ${roomNumber} not found.`);
 
   assertCanUpdateRoomFields(actor, existing, patch);
@@ -410,11 +455,11 @@ export async function updateRoomStatus(
   const nowIso = now.toISOString();
   const skipClean = patch.blockStatus === "dnd" || patch.blockStatus === "refused";
   const nextClean = patch.cleanlinessStatus ?? existing.cleanliness_status;
-  await db.run(
+  const updated = await sql.execute(
     `UPDATE rooms
      SET occupancy_status = ?, cleanliness_status = ?, inspection_status = ?,
          block_status = ?, maintenance_status = ?, version = version + 1, updated_at = ?
-     WHERE room_number = ?`,
+     WHERE room_number = ? AND tenant_id = ?`,
     [
       patch.occupancyStatus ?? existing.occupancy_status,
       skipClean && (nextClean === "in_progress" || existing.cleanliness_status === "in_progress") ? "dirty" : nextClean,
@@ -423,13 +468,15 @@ export async function updateRoomStatus(
       patch.maintenanceStatus ?? existing.maintenance_status,
       nowIso,
       roomNumber,
+      scope.tenantId,
     ],
   );
+  if (updated.changes !== 1) throw new ApiError(409, "CONCURRENT_MODIFICATION", "Room was modified concurrently. Please refresh.");
   if (skipClean) {
-    await db.run("UPDATE housekeeping_tasks SET status = ?, completed_at = NULL, expected_finish_at = NULL, version = version + 1, updated_at = ? WHERE room_number = ? AND status IN ('queued','claimed','in_progress','redo')", [patch.blockStatus, nowIso, roomNumber]);
+    await sql.execute("UPDATE housekeeping_tasks SET status = ?, completed_at = NULL, expected_finish_at = NULL, version = version + 1, updated_at = ? WHERE room_number = ? AND tenant_id = ? AND status IN ('queued','claimed','in_progress','redo')", [patch.blockStatus, nowIso, roomNumber, scope.tenantId]);
   }
   if (patch.inspectionStatus === "redo") {
-    await db.run("UPDATE housekeeping_tasks SET status = 'redo', version = version + 1, updated_at = ? WHERE id = (SELECT id FROM housekeeping_tasks WHERE room_number = ? ORDER BY updated_at DESC, created_at DESC LIMIT 1)", [nowIso, roomNumber]);
+    await sql.execute("UPDATE housekeeping_tasks SET status = 'redo', version = version + 1, updated_at = ? WHERE tenant_id = ? AND id = (SELECT id FROM housekeeping_tasks WHERE room_number = ? AND tenant_id = ? ORDER BY updated_at DESC, created_at DESC LIMIT 1)", [nowIso, scope.tenantId, roomNumber, scope.tenantId]);
   }
   await appendAuditLog(db, {
     actorId: actor.uid,
@@ -440,7 +487,9 @@ export async function updateRoomStatus(
     details: patch,
     at: nowIso,
   });
-  return db.first("SELECT * FROM rooms WHERE room_number = ?", [roomNumber]);
+  const saved = await sql.queryOne<Record<string, unknown>>("SELECT * FROM rooms WHERE room_number = ? AND tenant_id = ?", [roomNumber, scope.tenantId]);
+  if (!saved) throw new Error("Failed to read updated rooms row");
+  return omitTenantId(saved);
 }
 
 export async function claimHousekeepingTask(
@@ -448,13 +497,15 @@ export async function claimHousekeepingTask(
   actor: SessionUser,
   taskId: string,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   if (!isHkCleaningStaff(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Only Housekeeping cleaning staff may claim housekeeping tasks.");
   }
-  const existing = await db.first<{ id: string; status: string; claimed_by: string | null }>(
-    "SELECT id, status, claimed_by FROM housekeeping_tasks WHERE id = ?",
-    [taskId],
+  const sql = sqlFromScope(db, scope);
+  const existing = await sql.queryOne<{ id: string; status: string; claimed_by: string | null; room_number: string; version: number }>(
+    "SELECT id, status, claimed_by, room_number, version FROM housekeeping_tasks WHERE id = ? AND tenant_id = ?",
+    [taskId, scope.tenantId],
   );
   if (!existing) throw new ApiError(404, "TASK_NOT_FOUND", "Housekeeping task not found.");
   if (existing.claimed_by && existing.claimed_by !== actor.uid) {
@@ -462,11 +513,11 @@ export async function claimHousekeepingTask(
   }
 
   const nowIso = now.toISOString();
-  const res = await db.run(
+  const res = await sql.execute(
     `UPDATE housekeeping_tasks
      SET status = 'claimed', claimed_by = ?, version = version + 1, updated_at = ?
-     WHERE id = ? AND status = 'queued' AND claimed_by IS NULL`,
-    [actor.uid, nowIso, taskId],
+     WHERE id = ? AND tenant_id = ? AND status = 'queued' AND claimed_by IS NULL`,
+    [actor.uid, nowIso, taskId, scope.tenantId],
   );
   if (res.changes === 0) {
     throw new ApiError(409, "TASK_ALREADY_CLAIMED", "This task is no longer available to claim.");
@@ -480,15 +531,28 @@ export async function claimHousekeepingTask(
     entityId: taskId,
     at: nowIso,
   });
-  return db.first("SELECT * FROM housekeeping_tasks WHERE id = ?", [taskId]);
+  const saved = await sql.queryOne<Record<string, unknown>>("SELECT * FROM housekeeping_tasks WHERE id = ? AND tenant_id = ?", [taskId, scope.tenantId]);
+  if (!saved) throw new Error("Failed to read claimed housekeeping_tasks row");
+  await publishOpsEvent(scope, {
+    topic: "room.assigned",
+    idempotencyKey: opsEventKey("room.assigned", scope.tenantId, taskId, Number(saved.version ?? existing.version + 1)),
+    occurredAt: nowIso,
+    actorId: actor.uid,
+    payload: { roomNumber: existing.room_number, taskId, assigneeUid: actor.uid, action: "claim" },
+  });
+  return omitTenantId(saved);
 }
 
 // ============================================================================
 // Maintenance Inventory (READ-ONLY for everyone; ONLY Maintenance Manager in Admin mode)
 // ============================================================================
 
-export async function listMaintenanceInventory(db: SqlDatabase) {
-  return db.all("SELECT * FROM maintenance_inventory ORDER BY category ASC, name ASC");
+export async function listMaintenanceInventory(db: SqlDatabase, scope: OpsTenantScope = defaultOpsScope()) {
+  const rows = await sqlFromScope(db, scope).query<Record<string, unknown>>(
+    "SELECT * FROM maintenance_inventory WHERE tenant_id = ? ORDER BY category ASC, name ASC",
+    [scope.tenantId],
+  );
+  return omitTenantIdRows(rows);
 }
 
 export async function createMaintenanceInventoryItem(
@@ -497,6 +561,7 @@ export async function createMaintenanceInventoryItem(
   adminMode: boolean,
   input: { sku: string; name: string; category: string; unit?: string; quantity: number; minStock?: number; location?: string },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   assertCanMutateMaintenanceInventory(actor, adminMode);
   if (!Number.isInteger(input.quantity) || input.quantity < 0) {
@@ -506,13 +571,15 @@ export async function createMaintenanceInventoryItem(
   if (!Number.isInteger(minStock) || minStock < 0) {
     throw new ApiError(400, "INVALID_MIN_STOCK", "minStock must be a non-negative integer.");
   }
+  const sql = sqlFromScope(db, scope);
   const id = crypto.randomUUID();
   const nowIso = now.toISOString();
-  await db.run(
-    `INSERT INTO maintenance_inventory (id, sku, name, category, unit, quantity, min_stock, location, updated_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  const inserted = await sql.execute(
+    `INSERT INTO maintenance_inventory (id, tenant_id, sku, name, category, unit, quantity, min_stock, location, updated_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
+      scope.tenantId,
       input.sku.trim(),
       input.name.trim(),
       input.category.trim(),
@@ -525,6 +592,7 @@ export async function createMaintenanceInventoryItem(
       nowIso,
     ],
   );
+  if (inserted.changes !== 1) throw new Error("Failed to insert maintenance_inventory row");
   await appendAuditLog(db, {
     actorId: actor.uid,
     actorRole: actor.role,
@@ -534,7 +602,9 @@ export async function createMaintenanceInventoryItem(
     details: { sku: input.sku, quantity: input.quantity, adminMode },
     at: nowIso,
   });
-  return db.first("SELECT * FROM maintenance_inventory WHERE id = ?", [id]);
+  const saved = await sql.queryOne<Record<string, unknown>>("SELECT * FROM maintenance_inventory WHERE id = ? AND tenant_id = ?", [id, scope.tenantId]);
+  if (!saved) throw new Error("Failed to read inserted maintenance_inventory row");
+  return omitTenantId(saved);
 }
 
 export async function updateMaintenanceInventoryItem(
@@ -544,6 +614,7 @@ export async function updateMaintenanceInventoryItem(
   itemId: string,
   patch: { quantity?: number; minStock?: number; location?: string; name?: string },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   assertCanMutateMaintenanceInventory(actor, adminMode);
   if (patch.quantity !== undefined && (!Number.isInteger(patch.quantity) || patch.quantity < 0)) {
@@ -552,14 +623,15 @@ export async function updateMaintenanceInventoryItem(
   if (patch.minStock !== undefined && (!Number.isInteger(patch.minStock) || patch.minStock < 0)) {
     throw new ApiError(400, "INVALID_MIN_STOCK", "minStock must be a non-negative integer.");
   }
-  const existing = await db.first<Record<string, unknown>>("SELECT * FROM maintenance_inventory WHERE id = ?", [itemId]);
+  const sql = sqlFromScope(db, scope);
+  const existing = await sql.queryOne<Record<string, unknown>>("SELECT * FROM maintenance_inventory WHERE id = ? AND tenant_id = ?", [itemId, scope.tenantId]);
   if (!existing) throw new ApiError(404, "ITEM_NOT_FOUND", "Inventory item not found.");
   const nowIso = now.toISOString();
 
-  const invRes = await db.run(
+  const invRes = await sql.execute(
     `UPDATE maintenance_inventory
      SET name = ?, quantity = ?, min_stock = ?, location = ?, updated_by = ?, version = version + 1, updated_at = ?
-     WHERE id = ? AND version = ?`,
+     WHERE id = ? AND tenant_id = ? AND version = ?`,
     [
       patch.name ?? existing.name,
       patch.quantity ?? existing.quantity,
@@ -568,6 +640,7 @@ export async function updateMaintenanceInventoryItem(
       actor.uid,
       nowIso,
       itemId,
+      scope.tenantId,
       Number(existing.version ?? 1),
     ],
   );
@@ -583,7 +656,9 @@ export async function updateMaintenanceInventoryItem(
     details: { before: existing.quantity, after: patch.quantity ?? existing.quantity, adminMode },
     at: nowIso,
   });
-  return db.first("SELECT * FROM maintenance_inventory WHERE id = ?", [itemId]);
+  const saved = await sql.queryOne<Record<string, unknown>>("SELECT * FROM maintenance_inventory WHERE id = ? AND tenant_id = ?", [itemId, scope.tenantId]);
+  if (!saved) throw new Error("Failed to read updated maintenance_inventory row");
+  return omitTenantId(saved);
 }
 
 export async function createPurchaseRequest(
@@ -591,6 +666,7 @@ export async function createPurchaseRequest(
   actor: SessionUser,
   input: { inventoryId?: string | null; itemName: string; quantity: number; estimatedCost?: number; vendorName?: string; reason?: string },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   if (!canViewMaintenanceTeamTools(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Only the Maintenance team, HM, Admin, or Superuser may submit maintenance purchase requests.");
@@ -606,14 +682,16 @@ export async function createPurchaseRequest(
     throw new ApiError(400, "INVALID_COST", "estimatedCost must be a non-negative number.");
   }
 
+  const sql = sqlFromScope(db, scope);
   const id = crypto.randomUUID();
   const nowIso = now.toISOString();
-  await db.run(
+  const inserted = await sql.execute(
     `INSERT INTO maintenance_purchase_requests
-      (id, inventory_id, item_name, quantity, estimated_cost, vendor_name, reason, status, requested_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+      (id, tenant_id, inventory_id, item_name, quantity, estimated_cost, vendor_name, reason, status, requested_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
     [
       id,
+      scope.tenantId,
       input.inventoryId ?? null,
       input.itemName.trim(),
       input.quantity,
@@ -625,7 +703,10 @@ export async function createPurchaseRequest(
       nowIso,
     ],
   );
-  return db.first("SELECT * FROM maintenance_purchase_requests WHERE id = ?", [id]);
+  if (inserted.changes !== 1) throw new Error("Failed to insert maintenance_purchase_requests row");
+  const saved = await sql.queryOne<Record<string, unknown>>("SELECT * FROM maintenance_purchase_requests WHERE id = ? AND tenant_id = ?", [id, scope.tenantId]);
+  if (!saved) throw new Error("Failed to read inserted maintenance_purchase_requests row");
+  return omitTenantId(saved);
 }
 
 // ============================================================================
@@ -650,12 +731,16 @@ function validateLinenItems(items: Record<string, number>, requirePositiveTotal:
   return total;
 }
 
-export async function listLinenVendorBatches(db: SqlDatabase, actor: SessionUser) {
+export async function listLinenVendorBatches(db: SqlDatabase, actor: SessionUser, scope: OpsTenantScope = defaultOpsScope()) {
   const isMgmt = isAdminLike(actor) || hasRole(actor, "hm") || hasRole(actor, "hr");
   if (!isMgmt && actor.department !== "Housekeeping") {
     throw new ApiError(403, "FORBIDDEN", "Only Housekeeping, HM, HR, Admin, or Superuser may view linen vendor batches.");
   }
-  return db.all("SELECT * FROM linen_vendor_batches ORDER BY sent_date DESC, created_at DESC LIMIT 200");
+  const rows = await sqlFromScope(db, scope).query<Record<string, unknown>>(
+    "SELECT * FROM linen_vendor_batches WHERE tenant_id = ? ORDER BY sent_date DESC, created_at DESC LIMIT 200",
+    [scope.tenantId],
+  );
+  return omitTenantIdRows(rows);
 }
 
 export async function createLinenVendorBatch(
@@ -663,20 +748,23 @@ export async function createLinenVendorBatch(
   actor: SessionUser,
   input: { vendorName: string; manifestNo: string; sentDate: string; sentItems: Record<string, number> },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   const isMgmt = isAdminLike(actor) || hasRole(actor, "hm");
   if (!isMgmt && actor.department !== "Housekeeping") {
     throw new ApiError(403, "FORBIDDEN", "Only Housekeeping, HM, Admin, or Superuser may dispatch linen vendor batches.");
   }
   const sentTotal = validateLinenItems(input.sentItems, true);
+  const sql = sqlFromScope(db, scope);
   const id = crypto.randomUUID();
   const nowIso = now.toISOString();
-  await db.run(
+  const inserted = await sql.execute(
     `INSERT INTO linen_vendor_batches
-      (id, vendor_name, manifest_no, sent_date, sent_items_json, sent_total, signed_by_staff, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id, input.vendorName.trim(), input.manifestNo.trim(), input.sentDate, JSON.stringify(input.sentItems), sentTotal, actor.uid, nowIso, nowIso],
+      (id, tenant_id, vendor_name, manifest_no, sent_date, sent_items_json, sent_total, signed_by_staff, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [id, scope.tenantId, input.vendorName.trim(), input.manifestNo.trim(), input.sentDate, JSON.stringify(input.sentItems), sentTotal, actor.uid, nowIso, nowIso],
   );
+  if (inserted.changes !== 1) throw new Error("Failed to insert linen_vendor_batches row");
   await appendAuditLog(db, {
     actorId: actor.uid,
     actorRole: actor.role,
@@ -686,7 +774,9 @@ export async function createLinenVendorBatch(
     details: { manifestNo: input.manifestNo, sentTotal },
     at: nowIso,
   });
-  return db.first("SELECT * FROM linen_vendor_batches WHERE id = ?", [id]);
+  const saved = await sql.queryOne<Record<string, unknown>>("SELECT * FROM linen_vendor_batches WHERE id = ? AND tenant_id = ?", [id, scope.tenantId]);
+  if (!saved) throw new Error("Failed to read inserted linen_vendor_batches row");
+  return omitTenantId(saved);
 }
 
 export async function recordLinenVendorReturn(
@@ -695,6 +785,7 @@ export async function recordLinenVendorReturn(
   batchId: string,
   input: { returnedItems: Record<string, number>; claimAmount?: number; claimNotes?: string; invoiceNo?: string; invoiceAmount?: number },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   const isMgmt = isAdminLike(actor) || hasRole(actor, "hm");
   if (!isMgmt && actor.department !== "Housekeeping") {
@@ -702,9 +793,10 @@ export async function recordLinenVendorReturn(
   }
   validateLinenItems(input.returnedItems, false);
 
-  const existing = await db.first<{ sent_total: number; sent_items_json: string; returned_items_json: string }>(
-    "SELECT sent_total, sent_items_json, returned_items_json FROM linen_vendor_batches WHERE id = ?",
-    [batchId],
+  const sql = sqlFromScope(db, scope);
+  const existing = await sql.queryOne<{ sent_total: number; sent_items_json: string; returned_items_json: string }>(
+    "SELECT sent_total, sent_items_json, returned_items_json FROM linen_vendor_batches WHERE id = ? AND tenant_id = ?",
+    [batchId, scope.tenantId],
   );
   if (!existing) throw new ApiError(404, "BATCH_NOT_FOUND", "Linen vendor batch not found.");
 
@@ -736,12 +828,12 @@ export async function recordLinenVendorReturn(
         : "partial_return";
   const nowIso = now.toISOString();
 
-  await db.run(
+  const updated = await sql.execute(
     `UPDATE linen_vendor_batches
      SET returned_items_json = ?, returned_total = ?, variance_total = ?, status = ?,
          claim_amount = ?, claim_notes = ?, invoice_no = ?, invoice_amount = ?,
          version = version + 1, updated_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND tenant_id = ?`,
     [
       JSON.stringify(mergedReturned),
       returnedTotal,
@@ -753,8 +845,10 @@ export async function recordLinenVendorReturn(
       input.invoiceAmount ?? null,
       nowIso,
       batchId,
+      scope.tenantId,
     ],
   );
+  if (updated.changes !== 1) throw new ApiError(409, "CONCURRENT_MODIFICATION", "Linen vendor batch was modified concurrently. Please refresh.");
   await appendAuditLog(db, {
     actorId: actor.uid,
     actorRole: actor.role,
@@ -764,30 +858,33 @@ export async function recordLinenVendorReturn(
     details: { mergedReturned, returnedTotal, varianceTotal, status },
     at: nowIso,
   });
-  return db.first("SELECT * FROM linen_vendor_batches WHERE id = ?", [batchId]);
+  const saved = await sql.queryOne<Record<string, unknown>>("SELECT * FROM linen_vendor_batches WHERE id = ? AND tenant_id = ?", [batchId, scope.tenantId]);
+  if (!saved) throw new Error("Failed to read updated linen_vendor_batches row");
+  return omitTenantId(saved);
 }
 
 // ============================================================================
 // Lost & Found (Masked IDs on list views; Q3=A full ID on FO HOD / HM / Admin / Superuser detail)
 // ============================================================================
 
-export async function listLostAndFoundMasked(db: SqlDatabase) {
-  const rows = await db.all<Record<string, unknown>>(
-    "SELECT * FROM lost_and_found ORDER BY found_at DESC",
+export async function listLostAndFoundMasked(db: SqlDatabase, scope: OpsTenantScope = defaultOpsScope()) {
+  const rows = await sqlFromScope(db, scope).query<Record<string, unknown>>(
+    "SELECT * FROM lost_and_found WHERE tenant_id = ? ORDER BY found_at DESC",
+    [scope.tenantId],
   );
   return rows.map((r) => {
-    const out: Record<string, unknown> = { ...r, claimant_id_masked: maskIdLast4(r.claimant_id_full as string | null) };
+    const out: Record<string, unknown> = { ...omitTenantId(r), claimant_id_masked: maskIdLast4(r.claimant_id_full as string | null) };
     delete out.claimant_id_full;
     return out;
   });
 }
 
-export async function getLostAndFoundDetail(db: SqlDatabase, actor: SessionUser, id: string) {
-  const row = await db.first<Record<string, unknown>>("SELECT * FROM lost_and_found WHERE id = ?", [id]);
+export async function getLostAndFoundDetail(db: SqlDatabase, actor: SessionUser, id: string, scope: OpsTenantScope = defaultOpsScope()) {
+  const row = await sqlFromScope(db, scope).queryOne<Record<string, unknown>>("SELECT * FROM lost_and_found WHERE id = ? AND tenant_id = ?", [id, scope.tenantId]);
   if (!row) throw new ApiError(404, "LF_NOT_FOUND", "Lost & Found record not found.");
   const canSeeFullId = canViewFullGuestId(actor);
   const out: Record<string, unknown> = {
-    ...row,
+    ...omitTenantId(row),
     claimant_id_masked: maskIdLast4(row.claimant_id_full as string | null),
   };
   if (!canSeeFullId) {
@@ -801,17 +898,20 @@ export async function createLostAndFoundItem(
   actor: SessionUser,
   input: { roomNumber?: string; itemDescription?: string; description?: string; locationFound?: string },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   const desc = (input.itemDescription ?? input.description ?? "").trim();
   if (!desc) throw new ApiError(400, "INVALID_DESCRIPTION", "Item description is required.");
+  const sql = sqlFromScope(db, scope);
   const id = crypto.randomUUID();
   const nowIso = now.toISOString();
-  await db.run(
+  const inserted = await sql.execute(
     `INSERT INTO lost_and_found
-      (id, room_number, item_description, found_by, found_at, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'stored', ?, ?)`,
-    [id, input.roomNumber?.trim() || null, desc, actor.uid, nowIso, nowIso, nowIso],
+      (id, tenant_id, room_number, item_description, found_by, found_at, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'stored', ?, ?)`,
+    [id, scope.tenantId, input.roomNumber?.trim() || null, desc, actor.uid, nowIso, nowIso, nowIso],
   );
+  if (inserted.changes !== 1) throw new Error("Failed to insert lost_and_found row");
   await appendAuditLog(db, {
     actorId: actor.uid,
     actorRole: actor.role,
@@ -821,7 +921,7 @@ export async function createLostAndFoundItem(
     details: { roomNumber: input.roomNumber ?? null },
     at: nowIso,
   });
-  return getLostAndFoundDetail(db, actor, id);
+  return getLostAndFoundDetail(db, actor, id, scope);
 }
 
 export async function claimLostAndFoundItem(
@@ -830,12 +930,14 @@ export async function claimLostAndFoundItem(
   id: string,
   input: { claimantName: string; claimantIdFull?: string; notes?: string },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   const isMgmt = isAdminLike(actor) || hasRole(actor, "hm");
   if (!isMgmt && actor.department !== "Front Office") {
     throw new ApiError(403, "FORBIDDEN", "Only Front Office, HM, Admin, or Superuser may process Lost & Found claims.");
   }
-  const existing = await db.first<{ id: string; status: string }>("SELECT id, status FROM lost_and_found WHERE id = ?", [id]);
+  const sql = sqlFromScope(db, scope);
+  const existing = await sql.queryOne<{ id: string; status: string }>("SELECT id, status FROM lost_and_found WHERE id = ? AND tenant_id = ?", [id, scope.tenantId]);
   if (!existing) throw new ApiError(404, "LF_NOT_FOUND", "Lost & Found record not found.");
   if (existing.status === "claimed") {
     throw new ApiError(409, "ALREADY_CLAIMED", "This Lost & Found item has already been claimed.");
@@ -845,12 +947,11 @@ export async function claimLostAndFoundItem(
 
   const nowIso = now.toISOString();
   const claimNotes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 500) : null;
-  // M148: Atomic status guard prevents double handover
-  const claimRes = await db.run(
+  const claimRes = await sql.execute(
     `UPDATE lost_and_found
      SET status = 'claimed', claimant_name = ?, claimant_id_full = ?, claimed_at = ?, updated_at = ?
-     WHERE id = ? AND status != 'claimed'`,
-    [claimantName, input.claimantIdFull?.trim() || null, nowIso, nowIso, id],
+     WHERE id = ? AND tenant_id = ? AND status != 'claimed'`,
+    [claimantName, input.claimantIdFull?.trim() || null, nowIso, nowIso, id, scope.tenantId],
   );
   if (claimRes.changes !== 1) {
     throw new ApiError(409, "ALREADY_CLAIMED", "This Lost & Found item has already been claimed.");
@@ -864,7 +965,7 @@ export async function claimLostAndFoundItem(
     details: { claimantName, ...(claimNotes ? { notes: claimNotes } : {}) },
     at: nowIso,
   });
-  return getLostAndFoundDetail(db, actor, id);
+  return getLostAndFoundDetail(db, actor, id, scope);
 }
 
 // ============================================================================
@@ -938,33 +1039,37 @@ export async function getAttachment(db: SqlDatabase, actor: SessionUser, key: st
 // Daily Owner KPI Dashboard
 // ============================================================================
 
-export async function getDailyOwnerKpiDashboard(db: SqlDatabase, date?: string) {
+export async function getDailyOwnerKpiDashboard(db: SqlDatabase, date?: string, scope: OpsTenantScope = defaultOpsScope()) {
   const targetDate = date ?? klParts().date;
+  const sql = sqlFromScope(db, scope);
   const [roomsAgg, staffAgg, clockedInAgg, openTicketsAgg, pendingOtAgg, pendingLeaveAgg, linenDisputesAgg] =
     await Promise.all([
-      db.all<{ occupancy_status: string; cleanliness_status: string; block_status: string }>(
-        "SELECT occupancy_status, cleanliness_status, block_status FROM rooms",
+      sql.query<{ occupancy_status: string; cleanliness_status: string; block_status: string }>(
+        "SELECT occupancy_status, cleanliness_status, block_status FROM rooms WHERE tenant_id = ?",
+        [scope.tenantId],
       ),
-      db.first<{ cnt: number }>(
+      sql.queryOne<{ cnt: number }>(
         "SELECT COUNT(*) AS cnt FROM users WHERE active = 1 AND role NOT IN ('admin','superuser')",
       ),
-      db.first<{ cnt: number; late_cnt: number }>(
+      sql.queryOne<{ cnt: number; late_cnt: number }>(
         `SELECT COUNT(*) AS cnt, SUM(CASE WHEN late_minutes > 0 THEN 1 ELSE 0 END) AS late_cnt
          FROM attendance_daily_ledger WHERE work_date = ? AND clock_in_at IS NOT NULL`,
         [targetDate],
       ),
-      db.first<{ cnt: number; urgent_cnt: number }>(
+      sql.queryOne<{ cnt: number; urgent_cnt: number }>(
         `SELECT COUNT(*) AS cnt, SUM(CASE WHEN priority = 'urgent' THEN 1 ELSE 0 END) AS urgent_cnt
-         FROM maintenance_tickets WHERE status IN ('open','in_progress')`,
+         FROM maintenance_tickets WHERE tenant_id = ? AND status IN ('open','in_progress')`,
+        [scope.tenantId],
       ),
-      db.first<{ cnt: number }>(
+      sql.queryOne<{ cnt: number }>(
         "SELECT COUNT(*) AS cnt FROM ot_requests WHERE status IN ('pending_hod','pending_hm')",
       ),
-      db.first<{ cnt: number }>(
+      sql.queryOne<{ cnt: number }>(
         "SELECT COUNT(*) AS cnt FROM leave_requests WHERE status IN ('pending_hod','pending_hm','pending_hr')",
       ),
-      db.first<{ cnt: number }>(
-        "SELECT COUNT(*) AS cnt FROM linen_vendor_batches WHERE status = 'disputed'",
+      sql.queryOne<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM linen_vendor_batches WHERE tenant_id = ? AND status = 'disputed'",
+        [scope.tenantId],
       ),
     ]);
 

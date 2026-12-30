@@ -1,0 +1,27 @@
+ALTER TABLE rooms ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE housekeeping_tasks ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE hk_workflow_state ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE linen_ledger ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE linen_vendor_batches ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE maintenance_tickets ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE maintenance_inventory ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE maintenance_purchase_requests ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE pci_requests ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE room_block_requests ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE guest_requests ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE lost_and_found ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+ALTER TABLE pms_room_state ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'myciti';
+
+CREATE INDEX IF NOT EXISTS idx_rooms_tenant_floor ON rooms(tenant_id, floor, room_number);
+CREATE INDEX IF NOT EXISTS idx_hk_tasks_tenant_room_status ON housekeeping_tasks(tenant_id, room_number, status);
+CREATE INDEX IF NOT EXISTS idx_hk_workflow_state_tenant ON hk_workflow_state(tenant_id, id);
+CREATE INDEX IF NOT EXISTS idx_linen_ledger_tenant_created ON linen_ledger(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_linen_vendor_batches_tenant_sent ON linen_vendor_batches(tenant_id, sent_date, created_at);
+CREATE INDEX IF NOT EXISTS idx_maintenance_tickets_tenant_status ON maintenance_tickets(tenant_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_maintenance_inventory_tenant_category ON maintenance_inventory(tenant_id, category, name);
+CREATE INDEX IF NOT EXISTS idx_maintenance_purchase_requests_tenant_status ON maintenance_purchase_requests(tenant_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_pci_requests_tenant_status ON pci_requests(tenant_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_room_block_requests_tenant_created ON room_block_requests(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_guest_requests_tenant_status ON guest_requests(tenant_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_lost_and_found_tenant_found ON lost_and_found(tenant_id, found_at);
+CREATE INDEX IF NOT EXISTS idx_pms_room_state_tenant_room ON pms_room_state(tenant_id, room_number);

@@ -125,7 +125,7 @@ export async function listMyNotifications(db: SqlDatabase, actorOrUid: SessionUs
     }>(
       `SELECT id, room_number, category, details, priority, status, created_at
        FROM guest_requests
-       WHERE status IN ('open', 'assigned')
+       WHERE tenant_id = 'myciti' AND status IN ('open', 'assigned')
        ORDER BY created_at DESC LIMIT 20`,
     );
     for (const gr of openReqs) {
@@ -157,7 +157,7 @@ export async function listMyNotifications(db: SqlDatabase, actorOrUid: SessionUs
     }>(
       `SELECT id, room_number, area, title, priority, status, created_at
        FROM maintenance_tickets
-       WHERE status IN ('open', 'in_progress')
+       WHERE tenant_id = 'myciti' AND status IN ('open', 'in_progress')
        ORDER BY created_at DESC LIMIT 20`,
     );
     for (const mt of openMaint) {
