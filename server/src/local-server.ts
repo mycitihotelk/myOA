@@ -4,7 +4,9 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import type { SqlDatabase, SqlRow, SqlStatement } from "./db.ts";
-import { handleRequest, type RouterEnv } from "./router.ts";
+import { createOpsApp } from "./app.ts";
+import { createSqlAdapterFromSqlDatabase } from "./framework/db.ts";
+import type { RouterEnv } from "./router.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = path.resolve(__dirname, "..", "migrations");
@@ -96,7 +98,8 @@ export async function startLocalServer(options: {
         body: method === "GET" || method === "HEAD" ? undefined : bodyBuf.length > 0 ? bodyBuf : undefined,
       });
 
-      const webRes = await handleRequest(db, webReq, env);
+      const app = createOpsApp({ sql: createSqlAdapterFromSqlDatabase(db), db, routerEnv: env });
+      const webRes = await app.request(webReq);
       res.statusCode = webRes.status;
       webRes.headers.forEach((value, key) => {
         res.setHeader(key, value);

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createUserProfile, loginWithMobile } from "../src/auth.ts";
+import { createOpsApp } from "../src/app.ts";
+import { createSqlAdapterFromSqlDatabase } from "../src/framework/db.ts";
 import { openMigratedSqlite } from "../src/local-server.ts";
-import { handleRequest } from "../src/router.ts";
 
 const NOW = new Date("2026-12-20T01:00:00.000Z");
 const results = [];
@@ -41,12 +42,13 @@ async function fixture() {
     fo: await tokenOf("+60127771007"),
     hk2: await tokenOf("+60127771008"),
   };
+  const app = createOpsApp({ sql: createSqlAdapterFromSqlDatabase(db), db, now: NOW });
   const call = async (method, path, token, body) => {
-    const r = await handleRequest(db, new Request("https://myoa.local" + path, {
+    const r = await app.request("https://myoa.local" + path, {
       method,
       headers: { ...(token ? { authorization: "Bearer " + token } : {}), ...(body !== undefined ? { "content-type": "application/json" } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-    }), {}, NOW);
+    });
     return { status: r.status, body: await r.json() };
   };
   return { db, tokens, call };
