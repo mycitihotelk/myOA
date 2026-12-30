@@ -106,6 +106,7 @@ export function EndShiftCheck({ state, setState, staff, onToast, onDone }: Props
   const [counts, setCounts] = useState<Counts | null>(null);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const [ticked, setTicked] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (!isCleaner || store || me.status === "Shift Ended") return;
@@ -162,17 +163,28 @@ export function EndShiftCheck({ state, setState, staff, onToast, onDone }: Props
   };
   const anyVar = [variance.clean, variance.dirty, variance.stained].some((v) => Object.keys(v).length > 0);
   const setCount = (cat: keyof Counts, k: string, v: number) => setCounts({ ...counted, [cat]: { ...counted[cat], [k]: Math.max(0, Math.floor(v || 0)) } });
+  const shownKeys = (cat: keyof Counts, keys: readonly string[]) => keys.filter((k) => expected[cat][k] || counted[cat][k] || (cat === "clean" && (store.stocked[k] || store.toppedUp[k] || store.taken[k])));
+  const tickKey = (cat: keyof Counts, k: string) => cat + ":" + k;
+  const visibleItems = [
+    ...shownKeys("clean", CORE_ITEMS).map((k) => ({ cat: "clean" as const, k })),
+    ...shownKeys("dirty", LINEN_KEYS).map((k) => ({ cat: "dirty" as const, k })),
+    ...shownKeys("stained", LINEN_KEYS).map((k) => ({ cat: "stained" as const, k })),
+  ];
+  const checkedCount = visibleItems.filter((it) => ticked[tickKey(it.cat, it.k)]).length;
+  const allTicked = checkedCount === visibleItems.length;
 
   const section = (cat: keyof Counts, title: string, keys: readonly string[]) => {
-    const shown = keys.filter((k) => expected[cat][k] || counted[cat][k] || (cat === "clean" && (store.stocked[k] || store.toppedUp[k] || store.taken[k])));
+    const shown = shownKeys(cat, keys);
     return (
       <div style={{ marginTop: 10 }} data-testid={"end-shift-" + cat}>
         <div className="row"><strong>{title}</strong><span className="small">{tx("Expected")} {sumStock(expected[cat], keys)} {tx("· Counted")} {sumStock(counted[cat], keys)}</span></div>
         {shown.length === 0 && <div className="small">{tx("Nothing expected.")}</div>}
         {shown.map((k) => {
           const v = variance[cat][k] || 0;
+          const qty = counted[cat][k] || 0;
+          const key = tickKey(cat, k);
           return (
-            <div key={k} className="row" style={{ gap: 6, padding: "4px 0", borderBottom: "1px solid #edf3fb", flexWrap: "wrap" }}>
+            <div key={k} className="row" data-testid={"end-shift-row-" + cat + "-" + k} style={{ gap: 6, padding: "4px 0", borderBottom: "1px solid #edf3fb", flexWrap: "wrap" }}>
               <div style={{ minWidth: 0, flex: "1 1 120px" }}>
                 <div className="small" style={{ fontWeight: 700 }}>{k}</div>
                 <div className="small">
@@ -180,9 +192,18 @@ export function EndShiftCheck({ state, setState, staff, onToast, onDone }: Props
                   <strong>{expected[cat][k] || 0}</strong>
                 </div>
               </div>
-              <input className="inp" type="number" min={0} inputMode="numeric" style={{ width: 72 }} aria-label={"" + tx("Counted") + " " + cat + " " + k}
-                value={counted[cat][k] || 0} onChange={(e) => setCount(cat, k, Number(e.target.value))} />
-              <span className={"pill " + (v ? "p-red" : "p-green")} style={{ minWidth: 40, textAlign: "center" }}>{v > 0 ? "+" + v : v}</span>
+              <div className="row-start" style={{ gap: 6, flexWrap: "nowrap", marginLeft: "auto" }}>
+                <div className="stepper">
+                  <button type="button" className="step-btn" data-testid={"end-shift-dec-" + cat + "-" + k} aria-label={tx("Decrease counted") + " " + cat + " " + k} onClick={() => setCount(cat, k, qty - 1)}>−</button>
+                  <input className="inp" type="number" min={0} inputMode="numeric" data-testid={"end-shift-qty-" + cat + "-" + k} style={{ width: 56, padding: "4px 6px", textAlign: "center" }} aria-label={"" + tx("Counted") + " " + cat + " " + k}
+                    value={qty} onChange={(e) => setCount(cat, k, Number(e.target.value))} />
+                  <button type="button" className="step-btn" data-testid={"end-shift-inc-" + cat + "-" + k} aria-label={tx("Increase counted") + " " + cat + " " + k} onClick={() => setCount(cat, k, qty + 1)}>+</button>
+                </div>
+                <span className={"pill " + (v ? "p-red" : "p-green")} data-testid={"end-shift-var-" + cat + "-" + k} style={{ minWidth: 40, textAlign: "center" }}>{v > 0 ? "+" + v : v}</span>
+                <label className="row-start" style={{ minWidth: 44, minHeight: 44, justifyContent: "center", margin: 0 }}>
+                  <input type="checkbox" data-testid={"end-shift-tick-" + cat + "-" + k} aria-label={tx("Checked") + " " + cat + " " + k} checked={!!ticked[key]} onChange={(e) => setTicked({ ...ticked, [key]: e.target.checked })} />
+                </label>
+              </div>
             </div>
           );
         })}
@@ -216,8 +237,12 @@ export function EndShiftCheck({ state, setState, staff, onToast, onDone }: Props
         {anyVar && <div className="small" style={{ overflowWrap: "anywhere" }}>{[stockText(variance.clean), stockText(variance.dirty), stockText(variance.stained)].filter(Boolean).join(" · ")}</div>}
       </div>
       <textarea className="txt" style={{ marginTop: 8 }} placeholder={anyVar ? tx("Reason for variance (required)") : tx("Comment (optional)")} value={note} onChange={(e) => setNote(e.target.value)} />
+      <div className="row" style={{ marginTop: 10 }} data-testid="end-shift-progress">
+        <span className={"pill " + (allTicked ? "p-green" : "p-amber")}>{checkedCount} / {visibleItems.length} {tx("checked")}</span>
+        {!allTicked && <span className="small">{tx("Tick all items to submit")}</span>}
+      </div>
       <div className="small" style={{ marginTop: 6 }}>{tx("On submit, bring the extra clean linen and amenities back to Main HK Store and the dirty and stained linen to Soiled Holding (Laundry).")}</div>
-      <button className="btn green full" style={{ marginTop: 8 }} data-testid="end-shift-submit" disabled={busy || (anyVar && !note.trim())} onClick={() => void submit()}>
+      <button className="btn green full" style={{ marginTop: 8 }} data-testid="end-shift-submit" disabled={busy || (anyVar && !note.trim()) || !allTicked} onClick={() => void submit()}>
         {tx("Submit End Shift & Return to Main HK Store")}
       </button>
     </div>
