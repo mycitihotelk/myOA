@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/scheduled.test.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250405.0",
