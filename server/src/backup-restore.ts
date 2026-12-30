@@ -25,6 +25,7 @@ export const BACKUP_TABLES = [
   "announcement_receipts",
   "housekeeping_tasks",
   "guest_requests",
+  "staff_requests",
   "maintenance_tickets",
   "maintenance_inventory",
   "maintenance_purchase_requests",

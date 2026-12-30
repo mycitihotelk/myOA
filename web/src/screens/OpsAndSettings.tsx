@@ -6,7 +6,7 @@ import { AppState, LINEN_KEYS, AMENITY_KEYS, nowTime } from "../data";
 import { AmenityKey, BlockRequest, LinenKey, MaintCategory, StaffProfile, displayName, shownStaffName } from "../types";
 import { Icon } from "../icons";
 import { MYCITI_CLEANING_CHECKLISTS } from "../items";
-import { apiUpdateSetting, isLiveServerMode } from "../apiClient";
+import { apiCreateStaffRequest, apiDecideStaffRequest, apiListStaffRequests, apiUpdateSetting, isLiveServerMode, type ServerStaffRequest } from "../apiClient";
 import { refreshLiveHousekeeping, removeDuty, requestStayoverCleaning, saveDuty } from "../hkLive";
 import { DEFAULT_PUBLIC_DUTIES } from "../liveAdapter";
 import { blockedDuration, fmtMytDateTime, refreshRoomBlocks, submitBlockRequest } from "../roomRequests";
@@ -348,6 +348,12 @@ export function RequestsScreen({ state, setState, staff, kind, onToast, sa }: Pr
   React.useEffect(() => { setRoom(""); }, [kind]);
   const [title, setTitle] = useState("");
   const [urgent, setUrgent] = useState(false);
+  const liveStaff = kind === "staff" && isLiveServerMode();
+  const [staffRequests, setStaffRequests] = useState<ServerStaffRequest[]>([]);
+  const [staffLoading, setStaffLoading] = useState(liveStaff);
+  const [staffSubmitting, setStaffSubmitting] = useState(false);
+  const [staffComments, setStaffComments] = useState<Record<string, string>>({});
+  const [staffDecidingId, setStaffDecidingId] = useState<string | null>(null);
   const [svcType, setSvcType] = useState<"" | "FMK" | "MK">("");
   const [activeCat, setActiveCat] = useState<"Linen" | "Amenities" | "Fixtures" | null>("Linen");
   const GUEST_CAT_ITEMS: Record<"Linen" | "Amenities" | "Fixtures", string[]> = {
@@ -375,7 +381,78 @@ export function RequestsScreen({ state, setState, staff, kind, onToast, sa }: Pr
     return true;
   });
 
+  const loadStaffRequests = async () => {
+    if (!liveStaff) {
+      console.error("staff_requests.load_skipped", "not in live staff mode");
+      return;
+    }
+    setStaffLoading(true);
+    try {
+      const res = await apiListStaffRequests();
+      setStaffRequests(Array.isArray(res.staffRequests) ? res.staffRequests : []);
+    } catch (err) {
+      console.error("staff_requests.load_failed", err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : tx("Could not load staff requests."));
+    } finally {
+      setStaffLoading(false);
+    }
+  };
+
+  React.useEffect(() => {
+    if (!liveStaff) return;
+    void loadStaffRequests();
+  }, [liveStaff]);
+
+  const submitStaffLive = async () => {
+    if (!room.trim()) {
+      onToast(tx("Please enter a room or location."));
+      return;
+    }
+    if (!title.trim()) {
+      onToast(tx("Please enter request details."));
+      return;
+    }
+    setStaffSubmitting(true);
+    try {
+      await apiCreateStaffRequest({ room_or_area: room.trim(), details: title.trim(), urgent });
+      onToast(tx("Staff request sent."));
+      setRoom("");
+      setTitle("");
+      setUrgent(false);
+      await loadStaffRequests();
+    } catch (err) {
+      console.error("staff_requests.create_failed", err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : tx("Could not send staff request."));
+    } finally {
+      setStaffSubmitting(false);
+    }
+  };
+
+  const decideStaffLive = async (id: string, decision: "approved" | "rejected") => {
+    const comment = String(staffComments[id] || "").trim();
+    if (!comment) {
+      onToast(tx("Please enter a decision comment."));
+      return;
+    }
+    setStaffDecidingId(id);
+    try {
+      await apiDecideStaffRequest(id, decision, comment);
+      onToast(decision === "approved" ? tx("Staff request approved.") : tx("Staff request rejected."));
+      setStaffComments((prev) => ({ ...prev, [id]: "" }));
+      await loadStaffRequests();
+    } catch (err) {
+      console.error("staff_requests.decide_failed", id, decision, err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : tx("Could not decide staff request."));
+    } finally {
+      setStaffDecidingId(null);
+    }
+  };
+
   const addReq = () => {
+    if (liveStaff) {
+      void submitStaffLive();
+      return;
+    }
     if (!room.trim()) {
       onToast(kind === "guest" ? "Please enter a room number." : "Please enter a room or location.");
       return;
@@ -548,7 +625,7 @@ export function RequestsScreen({ state, setState, staff, kind, onToast, sa }: Pr
               <button className={"btn sm " + (urgent ? "red" : "grey")} onClick={ () => setUrgent((v) => !v)}>
                 {urgent ? tx("Urgent ✓") : tx("Mark Urgent")}
               </button>
-              <button className="btn blue sm" onClick={addReq}>{tx("Send Request")}</button>
+              <button className="btn blue sm" onClick={addReq} disabled={liveStaff && staffSubmitting}>{tx("Send Request")}</button>
             </div>
           </div>
         )}
@@ -636,7 +713,67 @@ export function RequestsScreen({ state, setState, staff, kind, onToast, sa }: Pr
         </div>
 )}
 
-      {list.map((r) => (
+      {liveStaff && staffLoading && (
+        <div className="box soft"><div className="small">{tx("Loading staff requests...")}</div></div>
+      )}
+      {liveStaff && !staffLoading && staffRequests.length === 0 && (
+        <div className="box soft"><div className="small">{tx("No staff requests yet.")}</div></div>
+      )}
+      {liveStaff && staffRequests.map((r) => {
+        const comment = staffComments[r.id] || "";
+        const deciding = staffDecidingId === r.id;
+        const statusLabel = r.status === "approved" ? "Approved" : r.status === "rejected" ? "Rejected" : "Pending";
+        const statusPill = r.status === "approved" ? "p-green" : r.status === "rejected" ? "p-red" : "p-grey";
+        return (
+          <div key={r.id} className={`box ${r.urgent && r.status === "pending" ? "red" : ""}`}>
+            <div className="row">
+              <div>
+                <div className="row-start">
+                  <strong>{r.roomOrArea} · {r.details}</strong>
+                  {r.urgent && <span className="pill p-red">{tx("Urgent")}</span>}
+                  <span className={`pill ${statusPill}`}>{tx(statusLabel)}</span>
+                  {r.departmentName ? <span className="pill p-blue">{r.departmentName}</span> : null}
+                </div>
+                <div className="small" style={{ marginTop: 4 }}>
+                  {tx("Created by")} <strong>{r.requesterName}</strong> {tx("at")} {fmtMytDateTime(r.createdAt)}
+                </div>
+                {(r.status === "approved" || r.status === "rejected") && (
+                  <div className="small" style={{ marginTop: 4 }}>
+                    {tx("Decided by")} <strong>{r.decidedByName || "—"}</strong> {tx("at")} {fmtMytDateTime(r.decidedAt)}
+                    {r.decisionComment ? " · " + r.decisionComment : ""}
+                  </div>
+                )}
+                {r.status === "pending" && r.canDecide && (
+                  <div className="row-start" style={{ marginTop: 8, gap: 6, flexWrap: "wrap" }}>
+                    <input
+                      className="inp"
+                      placeholder={tx("Decision comment")}
+                      value={comment}
+                      onChange={(e) => setStaffComments((prev) => ({ ...prev, [r.id]: e.target.value }))}
+                      aria-label={tx("Decision comment")}
+                    />
+                    <button
+                      className="btn green sm"
+                      disabled={deciding || !comment.trim()}
+                      onClick={() => void decideStaffLive(r.id, "approved")}
+                    >
+                      {tx("Approve")}
+                    </button>
+                    <button
+                      className="btn red sm"
+                      disabled={deciding || !comment.trim()}
+                      onClick={() => void decideStaffLive(r.id, "rejected")}
+                    >
+                      {tx("Reject")}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })}
+      {!liveStaff && list.map((r) => (
         <div key={r.id} className={`box ${r.urgent && r.status !== "Done" ? "red" : ""}`}>
           <div className="row">
             <div>

@@ -1221,6 +1221,7 @@ const USER_FK_OWN_ROWS: ReadonlyArray<[string, string]> = [
   ["leave_deletion_requests", "uid"],
   ["leave_year_end_settlements", "uid"],
   ["leave_requests", "uid"],
+  ["staff_requests", "requester_id"],
   ["daily_shift_snapshots", "uid"],
 ];
 
@@ -1245,6 +1246,7 @@ const USER_FK_NULLABLE_REFS: ReadonlyArray<[string, string]> = [
   ["linen_vendor_batches", "signed_by_staff"],
   ["lost_and_found", "authorized_by"],
   ["ezee_reconciliation_queue", "resolved_by"],
+  ["staff_requests", "decided_by"],
 ];
 
 const USER_FK_REQUIRED_REFS: ReadonlyArray<[string, string]> = [

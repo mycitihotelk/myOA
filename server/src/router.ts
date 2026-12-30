@@ -109,6 +109,7 @@ import {
   type RosterDayEntry,
 } from "./rosters.ts";
 import { deleteNationalHoliday, listNationalHolidays, updateNationalHoliday, upsertNationalHoliday } from "./holidays.ts";
+import { createStaffRequest, decideStaffRequest, listStaffRequests } from "./staff-requests.ts";
 import { processSyncOp, type SyncOpInput } from "./sync-queue.ts";
 import type { AssignableRole, Department, Role, SessionUser, UserRecord } from "./types.ts";
 
@@ -1049,6 +1050,26 @@ export async function handleRequest(
     if (method === "PUT" && path === "/api/settings") {
       const body = await readJson<{ key: string; value: unknown }>(request);
       return json(request, await updateSetting(db, actor, body.key, body.value, now));
+    }
+
+    if (method === "GET" && path === "/api/staff-requests") {
+      return json(request, { staffRequests: await listStaffRequests(db, actor) });
+    }
+    if (method === "POST" && path === "/api/staff-requests") {
+      const body = await readJson<{
+        room_or_area?: unknown;
+        roomOrArea?: unknown;
+        details?: unknown;
+        urgent?: unknown;
+      }>(request);
+      return json(request, { staffRequest: await createStaffRequest(db, actor, body, now) }, 201);
+    }
+    const staffDecideMatch = /^\/api\/staff-requests\/([^/]+)\/decide$/.exec(path);
+    if (method === "POST" && staffDecideMatch) {
+      const body = await readJson<{ decision?: unknown; comment?: unknown }>(request);
+      return json(request, {
+        staffRequest: await decideStaffRequest(db, actor, decodeURIComponent(staffDecideMatch[1]), body, now),
+      });
     }
 
     // Offline Sync Queue
