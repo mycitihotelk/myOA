@@ -5,3 +5,10 @@ workers_dev = false
 
 [triggers]
 crons = ["*/5 * * * *"]
+
+[[services]]
+binding = "MYOA_SERVER"
+service = "myoa-server"
+
+[observability]
+enabled = true
