@@ -150,7 +150,7 @@ export async function run(h) {
     record(SEC_AH, "POS", "AH7: Completing a room logs its linen and amenities against that floor's Linen Store", storeNote.includes("Floor 3 Linen Store") && Number((card3.match(/Room logs \((\d+)\)/) || [])[1]) === alloc.floorStore(st0, 3).roomLogs.length + 1, card3.replace(/\s+/g, " ").slice(0, 200));
 
     // AH8: End Shift UI variance
-    await pAH.locator("button").filter({ hasText: "3. End of Shift" }).click(); await pAH.waitForTimeout(200);
+    await pAH.locator("button").filter({ hasText: "End of Shift" }).click(); await pAH.waitForTimeout(200);
     const endFloor = await pAH.locator("[data-testid='end-shift-floor']").innerText();
     const firstIn = pAH.locator("[data-testid='end-shift-clean'] input").first();
     const cur = Number(await firstIn.inputValue());
@@ -159,6 +159,9 @@ export async function run(h) {
     const blocked = await pAH.locator("[data-testid='end-shift-submit']").isDisabled();
     await checkOverflow(pAH, "AH end shift", allOverflows);
     await pAH.locator("[data-testid='end-shift-check'] textarea").fill("One extra found");
+    const ticks = pAH.locator("[data-testid='end-shift-check'] input[type='checkbox']");
+    const tickCount = await ticks.count();
+    for (let i = 0; i < tickCount; i++) await ticks.nth(i).check();
     await pAH.locator("[data-testid='end-shift-submit']").click(); await pAH.waitForTimeout(200);
     const doneTxt = await pAH.locator("[data-testid='end-shift-done']").innerText();
     record(SEC_AH, "POS", "AH8: End Shift inventory check computes variance, requires a reason and returns stock", endFloor.includes("Floor 3 Linen Store") && varTxt.includes("Variance found") && blocked && doneTxt.includes("returned to Main HK Store") && doneTxt.includes("Soiled Holding"), endFloor + " | " + doneTxt.slice(0, 120));
