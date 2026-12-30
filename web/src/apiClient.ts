@@ -940,3 +940,35 @@ export async function apiClaimLostFound(id: string, input: Record<string, unknow
 export async function apiCreateMaintenancePurchase(input: Record<string, unknown>): Promise<{ request: Record<string, unknown> }> {
   return apiReq("/api/maintenance/purchase-requests", { method: "POST", body: input });
 }
+
+export interface ServerStaffRequest {
+  id: string;
+  requesterId: string;
+  requesterName: string;
+  departmentId: string | null;
+  departmentName: string;
+  roomOrArea: string;
+  details: string;
+  urgent: boolean;
+  status: "pending" | "approved" | "rejected";
+  decidedBy: string | null;
+  decidedByName: string;
+  decisionComment: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+  canDecide: boolean;
+}
+
+export async function apiListStaffRequests(): Promise<{ staffRequests: ServerStaffRequest[] }> {
+  return apiReq("/api/staff-requests");
+}
+
+export async function apiCreateStaffRequest(input: { room_or_area: string; details: string; urgent: boolean }): Promise<{ staffRequest: ServerStaffRequest }> {
+  return apiReq("/api/staff-requests", { method: "POST", body: input });
+}
+
+export async function apiDecideStaffRequest(id: string, decision: "approved" | "rejected", comment: string): Promise<{ staffRequest: ServerStaffRequest }> {
+  return apiReq("/api/staff-requests/" + encodeURIComponent(id) + "/decide", { method: "POST", body: { decision, comment } });
+}
