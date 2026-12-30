@@ -156,14 +156,20 @@ await runTest("01. Migration has zero seed data & codebase has zero Engineering/
 
   // Scan all MyOA source files for forbidden legacy strings
   const scanDirs = [path.join(ROOT_DIR, "src"), path.join(ROOT_DIR, "migrations")];
-  for (const dir of scanDirs) {
+  const scanDir = (dir) => {
     for (const file of fs.readdirSync(dir)) {
-      const text = fs.readFileSync(path.join(dir, file), "utf8");
+      const full = path.join(dir, file);
+      if (fs.statSync(full).isDirectory()) {
+        scanDir(full);
+        continue;
+      }
+      const text = fs.readFileSync(full, "utf8");
       assert.ok(!/\bEngineering\b/i.test(text), `Forbidden 'Engineering' found in ${file}`);
       assert.ok(!/AutoCount/i.test(text), `Forbidden 'AutoCount' found in ${file}`);
       assert.ok(!/myciti-payroll/i.test(text), `Forbidden 'myciti-payroll' found in ${file}`);
     }
-  }
+  };
+  for (const dir of scanDirs) scanDir(dir);
 });
 
 await runTest("02. Auth: PBKDF2 mobile+password login, invalid password, session verify, logout & change password", async () => {

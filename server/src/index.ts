@@ -1,6 +1,6 @@
+import { createOpsApp } from "./app.ts";
 import { runCronTick } from "./cron.ts";
 import { wrapD1 } from "./db.ts";
-import { handleRequest } from "./router.ts";
 import type { MyoaEnv } from "./types.ts";
 
 export default {
@@ -15,13 +15,8 @@ export default {
         headers: { "content-type": "application/json" },
       });
     }
-    const db = wrapD1(env.DB);
-    return handleRequest(db, request, {
-      cronSecret: env.MYOA_CRON_SECRET || env.CRON_SECRET,
-      ezeeSyncToken: env.EZEE_SYNC_TOKEN,
-      backupSigningSecret: env.MYOA_BACKUP_SECRET || env.MYOA_CRON_SECRET || env.CRON_SECRET,
-      revenueDb: env.REVENUE_DB ? wrapD1(env.REVENUE_DB) : undefined,
-    });
+    const app = createOpsApp();
+    return app.fetch(request, env);
   },
 
   async scheduled(_event: ScheduledEvent, env: MyoaEnv): Promise<void> {

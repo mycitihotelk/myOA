@@ -109,6 +109,9 @@ import {
   type RosterDayEntry,
 } from "./rosters.ts";
 import { deleteNationalHoliday, listNationalHolidays, updateNationalHoliday, upsertNationalHoliday } from "./holidays.ts";
+import { requestContextFromSessionUser } from "./framework/context.ts";
+import { createSqlAdapterFromSqlDatabase } from "./framework/db.ts";
+import { createDefaultOpsEventBus } from "./framework/event-bus.ts";
 import { createStaffRequest, decideStaffRequest, listStaffRequests } from "./staff-requests.ts";
 import { processSyncOp, type SyncOpInput } from "./sync-queue.ts";
 import type { AssignableRole, Department, Role, SessionUser, UserRecord } from "./types.ts";
@@ -141,7 +144,7 @@ function isAllowedOrigin(request: Request, origin: string): boolean {
   return false;
 }
 
-function corsHeaders(request: Request): Record<string, string> {
+export function corsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("origin");
   const base: Record<string, string> = {
     "access-control-allow-methods": "GET,POST,PATCH,PUT,DELETE,OPTIONS",
@@ -1053,7 +1056,9 @@ export async function handleRequest(
     }
 
     if (method === "GET" && path === "/api/staff-requests") {
-      return json(request, { staffRequests: await listStaffRequests(db, actor) });
+      const sql = createSqlAdapterFromSqlDatabase(db);
+      const ctx = requestContextFromSessionUser(actor);
+      return json(request, { staffRequests: await listStaffRequests(sql, ctx, actor) });
     }
     if (method === "POST" && path === "/api/staff-requests") {
       const body = await readJson<{
@@ -1062,13 +1067,19 @@ export async function handleRequest(
         details?: unknown;
         urgent?: unknown;
       }>(request);
-      return json(request, { staffRequest: await createStaffRequest(db, actor, body, now) }, 201);
+      const sql = createSqlAdapterFromSqlDatabase(db);
+      const ctx = requestContextFromSessionUser(actor);
+      const eventBus = createDefaultOpsEventBus({ db });
+      return json(request, { staffRequest: await createStaffRequest(sql, ctx, eventBus, actor, body, now) }, 201);
     }
     const staffDecideMatch = /^\/api\/staff-requests\/([^/]+)\/decide$/.exec(path);
     if (method === "POST" && staffDecideMatch) {
       const body = await readJson<{ decision?: unknown; comment?: unknown }>(request);
+      const sql = createSqlAdapterFromSqlDatabase(db);
+      const ctx = requestContextFromSessionUser(actor);
+      const eventBus = createDefaultOpsEventBus({ db });
       return json(request, {
-        staffRequest: await decideStaffRequest(db, actor, decodeURIComponent(staffDecideMatch[1]), body, now),
+        staffRequest: await decideStaffRequest(sql, ctx, eventBus, actor, decodeURIComponent(staffDecideMatch[1]), body, now),
       });
     }
 
