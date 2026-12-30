@@ -28,7 +28,7 @@ describe("myoa-cron-worker scheduled tick", () => {
     globalFetchCalls = [];
     globalThis.fetch = async (input, init) => {
       globalFetchCalls.push({ input, init });
-      return jsonResponse(200, { ok: true });
+      return jsonResponse(599, { error: "global fetch should not succeed this tick" });
     };
   });
 
@@ -131,7 +131,27 @@ describe("myoa-cron-worker scheduled tick", () => {
     });
   });
 
+  it("rejects scheduled() when the cron secret is missing", async () => {
+    const env = {
+      MYOA_SERVER_URL: "https://myoa-server.example.test",
+      MYOA_SERVER: {
+        fetch: async () => jsonResponse(200, { ok: true }),
+      },
+    };
+
+    await assert.rejects(() => worker.scheduled({}, env, {}), (err) => {
+      assert.equal(err instanceof Error, true);
+      assert.match(String(err.message), /MYOA_CRON_SECRET is not set/);
+      return true;
+    });
+    assert.equal(globalFetchCalls.length, 0);
+  });
+
   it("falls back to global fetch only when MYOA_SERVER is unbound", async () => {
+    globalThis.fetch = async (input, init) => {
+      globalFetchCalls.push({ input, init });
+      return jsonResponse(200, { ok: true });
+    };
     const env = {
       MYOA_CRON_SECRET: SECRET,
       MYOA_SERVER_URL: "https://myoa-server.example.test",
