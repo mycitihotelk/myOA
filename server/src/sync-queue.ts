@@ -1,5 +1,6 @@
 import { batchWithAudit } from "./audit-log.ts";
 import { ApiError, type SqlDatabase } from "./db.ts";
+import { defaultOpsScope, opsEventKey, publishOpsEvent, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
 import { assertCanUpdateRoomFields } from "./operations.ts";
 import { canViewGuestRequests, hasRole, isAdminLike } from "./rbac.ts";
 import type { SessionUser } from "./types.ts";
@@ -35,6 +36,7 @@ export async function processSyncOp(
   actor: SessionUser,
   input: SyncOpInput,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<SyncOpResult> {
   if (!input.clientOpId || typeof input.clientOpId !== "string") {
     throw new ApiError(400, "INVALID_OP_ID", "clientOpId is required.");
@@ -84,9 +86,10 @@ export async function processSyncOp(
     };
   }
 
-  const row = await db.first<Record<string, unknown>>(
-    `SELECT * FROM ${meta.table} WHERE ${meta.pk} = ?`,
-    [input.entityId],
+  const sql = sqlFromScope(db, scope);
+  const row = await sql.queryOne<Record<string, unknown>>(
+    `SELECT * FROM ${meta.table} WHERE ${meta.pk} = ? AND tenant_id = ?`,
+    [input.entityId, scope.tenantId],
   );
   if (!row) {
     throw new ApiError(404, "ENTITY_NOT_FOUND", `${input.entityType} ${input.entityId} not found.`);
@@ -153,11 +156,11 @@ export async function processSyncOp(
   let updateChanges = 0;
 
   if (input.entityType === "room") {
-    const res = await db.run(
+    const res = await sql.execute(
       `UPDATE rooms
        SET occupancy_status = ?, cleanliness_status = ?, inspection_status = ?,
            block_status = ?, maintenance_status = ?, version = ?, updated_at = ?
-       WHERE room_number = ? AND version = ?`,
+       WHERE room_number = ? AND tenant_id = ? AND version = ?`,
       [
         (input.payload.occupancyStatus as string | undefined) ?? row.occupancy_status,
         (input.payload.cleanlinessStatus as string | undefined) ?? row.cleanliness_status,
@@ -167,23 +170,24 @@ export async function processSyncOp(
         nextVersion,
         nowIso,
         input.entityId,
+        scope.tenantId,
         input.expectedVersion,
       ],
     );
     updateChanges = res.changes;
   } else {
     const status = String(input.payload.status ?? "in_progress");
-    const res = await db.run(
-      `UPDATE ${meta.table} SET status = ?, version = ?, updated_at = ? WHERE ${meta.pk} = ? AND version = ?`,
-      [status, nextVersion, nowIso, input.entityId, input.expectedVersion],
+    const res = await sql.execute(
+      `UPDATE ${meta.table} SET status = ?, version = ?, updated_at = ? WHERE ${meta.pk} = ? AND tenant_id = ? AND version = ?`,
+      [status, nextVersion, nowIso, input.entityId, scope.tenantId, input.expectedVersion],
     );
     updateChanges = res.changes;
   }
 
   if (updateChanges === 0) {
-    const latest = await db.first<{ version: number }>(
-      `SELECT version FROM ${meta.table} WHERE ${meta.pk} = ?`,
-      [input.entityId],
+    const latest = await sql.queryOne<{ version: number }>(
+      `SELECT version FROM ${meta.table} WHERE ${meta.pk} = ? AND tenant_id = ?`,
+      [input.entityId, scope.tenantId],
     );
     const serverVer = latest?.version ?? currentVersion;
     const reason = `Concurrent version conflict: expected ${input.expectedVersion}, server has ${serverVer}`;
@@ -223,6 +227,41 @@ export async function processSyncOp(
       at: nowIso,
     },
   );
+
+  const nextStatus = String(input.payload.status ?? "");
+  if (input.entityType === "housekeeping_task" && nextStatus === "in_progress") {
+    await publishOpsEvent(scope, {
+      topic: "cleaning.started",
+      idempotencyKey: opsEventKey("cleaning.started", scope.tenantId, input.entityId, nextVersion),
+      occurredAt: nowIso,
+      actorId: actor.uid,
+      payload: { taskId: input.entityId, roomNumber: row.room_number },
+    });
+  } else if (input.entityType === "housekeeping_task" && nextStatus === "completed") {
+    await publishOpsEvent(scope, {
+      topic: "cleaning.finished",
+      idempotencyKey: opsEventKey("cleaning.finished", scope.tenantId, input.entityId, nextVersion),
+      occurredAt: nowIso,
+      actorId: actor.uid,
+      payload: { taskId: input.entityId, roomNumber: row.room_number },
+    });
+  } else if (input.entityType === "maintenance_ticket" && (nextStatus === "resolved" || nextStatus === "closed")) {
+    await publishOpsEvent(scope, {
+      topic: "maintenance.done",
+      idempotencyKey: opsEventKey("maintenance.done", scope.tenantId, input.entityId, nextVersion),
+      occurredAt: nowIso,
+      actorId: actor.uid,
+      payload: { ticketId: input.entityId, status: nextStatus },
+    });
+  } else if (input.entityType === "guest_request" && nextStatus === "completed") {
+    await publishOpsEvent(scope, {
+      topic: "guest_request.completed",
+      idempotencyKey: opsEventKey("guest_request.completed", scope.tenantId, input.entityId, nextVersion),
+      occurredAt: nowIso,
+      actorId: actor.uid,
+      payload: { requestId: input.entityId, roomNumber: row.room_number },
+    });
+  }
 
   return {
     clientOpId: input.clientOpId,

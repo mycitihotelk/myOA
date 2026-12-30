@@ -112,6 +112,9 @@ import { deleteNationalHoliday, listNationalHolidays, updateNationalHoliday, ups
 import { requestContextFromSessionUser } from "./framework/context.ts";
 import { createSqlAdapterFromSqlDatabase } from "./framework/db.ts";
 import { createDefaultOpsEventBus } from "./framework/event-bus.ts";
+import { opsScopeFromContext } from "./framework/ops-scope.ts";
+import { completeGuestRequest, createGuestRequest, listGuestRequests } from "./guest-requests.ts";
+import { createMaintenanceTicket, listMaintenanceTickets, resolveMaintenanceTicket } from "./maintenance-tickets.ts";
 import { createStaffRequest, decideStaffRequest, listStaffRequests } from "./staff-requests.ts";
 import { processSyncOp, type SyncOpInput } from "./sync-queue.ts";
 import type { AssignableRole, Department, Role, SessionUser, UserRecord } from "./types.ts";
@@ -297,6 +300,11 @@ export async function handleRequest(
       throw new ApiError(401, "UNAUTHORIZED", "Authentication required.");
     }
     const actor: SessionUser = session.user;
+    const opsScope = opsScopeFromContext(
+      requestContextFromSessionUser(actor),
+      createDefaultOpsEventBus({ db }),
+      createSqlAdapterFromSqlDatabase(db),
+    );
 
     // Auth & Session (allowed even when mustChangePassword is true)
     if (method === "GET" && path === "/api/auth/me") {
@@ -434,7 +442,7 @@ export async function handleRequest(
       const res = await recordClockPunch(db, actor, { action: body.action, geo: body.geo ?? {}, earlyOutReason: body.earlyOutReason, requestIp: request.headers.get("cf-connecting-ip") }, now);
       if (body.action === "out") {
         try {
-          await releaseTopUpDutiesForUid(db, actor.uid, now, actor.role);
+          await releaseTopUpDutiesForUid(db, actor.uid, now, actor.role, opsScope);
         } catch (err) {
           console.info("hk_topup_duty_released_clockout failed after clock-out", { uid: actor.uid, error: err instanceof Error ? err.message : String(err) });
           throw err;
@@ -442,7 +450,7 @@ export async function handleRequest(
       }
       if (actor.department === "Housekeeping") {
         try {
-          await runDispatch(db, now);
+          await runDispatch(db, now, opsScope);
         } catch (err) {
           console.info("hk dispatch skipped after clock punch", { uid: actor.uid, error: err instanceof Error ? err.message : String(err) });
         }
@@ -773,7 +781,7 @@ export async function handleRequest(
     // Operations: Rooms, Task Claim, Maintenance Inventory, Linen, Lost & Found, Attachments, Owner KPI
     if (method === "GET" && path === "/api/rooms") {
       const floorParam = url.searchParams.get("floor");
-      return json(request, { rooms: await listRooms(db, floorParam ? Number(floorParam) : undefined) });
+      return json(request, { rooms: await listRooms(db, floorParam ? Number(floorParam) : undefined, opsScope) });
     }
     const roomPatchMatch = /^\/api\/rooms\/([^/]+)$/.exec(path);
     if (method === "PATCH" && roomPatchMatch) {
@@ -784,10 +792,10 @@ export async function handleRequest(
         blockStatus?: string;
         maintenanceStatus?: string;
       }>(request);
-      const room = await updateRoomStatus(db, actor, decodeURIComponent(roomPatchMatch[1]), body, now);
+      const room = await updateRoomStatus(db, actor, decodeURIComponent(roomPatchMatch[1]), body, now, opsScope);
       if (body.blockStatus === "dnd" || body.blockStatus === "refused") {
         try {
-          await runDispatch(db, now);
+          await runDispatch(db, now, opsScope);
         } catch (err) {
           console.info("hk dispatch skipped after DND/Refused", { room: decodeURIComponent(roomPatchMatch[1]), error: err instanceof Error ? err.message : String(err) });
         }
@@ -804,18 +812,18 @@ export async function handleRequest(
         expectedMinutes?: number;
       }>(request);
       if ((body.action ?? "assign") === "start") {
-        await assertFloorStockBeforeRoomStart(db, actor, decodeURIComponent(roomAssignMatch[1]), now);
+        await assertFloorStockBeforeRoomStart(db, actor, decodeURIComponent(roomAssignMatch[1]), now, opsScope);
       }
-      const res = await assignOrUpdateRoomTask(db, actor, decodeURIComponent(roomAssignMatch[1]), body, now);
+      const res = await assignOrUpdateRoomTask(db, actor, decodeURIComponent(roomAssignMatch[1]), body, now, opsScope);
       if (body.action === "complete") {
         try {
-          await runDispatch(db, now);
+          await runDispatch(db, now, opsScope);
         } catch (err) {
           console.info("hk dispatch skipped after room complete", { room: decodeURIComponent(roomAssignMatch[1]), error: err instanceof Error ? err.message : String(err) });
         }
       } else if (res.task) {
         try {
-          await trackManualAssignment(db, String(res.task.id), now);
+          await trackManualAssignment(db, String(res.task.id), now, opsScope);
         } catch (err) {
           console.info("trackManualAssignment failed after room assign/start", { taskId: res.task.id, error: err instanceof Error ? err.message : String(err) });
           throw err;
@@ -824,41 +832,41 @@ export async function handleRequest(
       return json(request, res);
     }
     if (method === "GET" && path === "/api/room-blocks") {
-      return json(request, await listRoomBlocks(db, actor, now));
+      return json(request, await listRoomBlocks(db, actor, now, opsScope));
     }
     if (method === "POST" && path === "/api/room-blocks") {
       const body = await readJson<{ room?: string; action?: string; reason?: string; photo?: string | null }>(request);
-      return json(request, await createRoomBlockRequest(db, actor, body, now), 201);
+      return json(request, await createRoomBlockRequest(db, actor, body, now, opsScope), 201);
     }
     if (method === "GET" && path === "/api/pci") {
-      return json(request, await listActivePci(db, actor));
+      return json(request, await listActivePci(db, actor, opsScope));
     }
     if (method === "POST" && path === "/api/pci") {
       const body = await readJson<{ room?: string }>(request);
-      return json(request, await createPci(db, actor, body, now), 201);
+      return json(request, await createPci(db, actor, body, now, opsScope), 201);
     }
     const pciMatch = /^\/api\/pci\/([^/]+)$/.exec(path);
     if (method === "PATCH" && pciMatch) {
       const body = await readJson<Parameters<typeof updatePci>[3]>(request);
-      return json(request, await updatePci(db, actor, decodeURIComponent(pciMatch[1]), body, now));
+      return json(request, await updatePci(db, actor, decodeURIComponent(pciMatch[1]), body, now, opsScope));
     }
     if (method === "GET" && path === "/api/housekeeping/shift-staff") {
       const shift = await listHousekeepingShiftStaff(db, actor, now);
-      return json(request, { ...shift, workflow: await getWorkflow(db, actor, now) });
+      return json(request, { ...shift, workflow: await getWorkflow(db, actor, now, opsScope) });
     }
     if (method === "GET" && path === "/api/housekeeping/workflow") {
-      return json(request, { workflow: await getWorkflow(db, actor, now) });
+      return json(request, { workflow: await getWorkflow(db, actor, now, opsScope) });
     }
     if (method === "POST" && path === "/api/housekeeping/workflow") {
       const body = await readJson<WorkflowAction>(request);
-      return json(request, await applyWorkflowAction(db, actor, body, now));
+      return json(request, await applyWorkflowAction(db, actor, body, now, opsScope));
     }
     const taskClaimMatch = /^\/api\/(?:housekeeping|operations)\/tasks\/([^/]+)\/claim$/.exec(path);
     if (method === "POST" && taskClaimMatch) {
-      const task = await claimHousekeepingTask(db, actor, decodeURIComponent(taskClaimMatch[1]), now);
+      const task = await claimHousekeepingTask(db, actor, decodeURIComponent(taskClaimMatch[1]), now, opsScope);
       if (task?.id) {
         try {
-          await trackManualAssignment(db, String(task.id), now);
+          await trackManualAssignment(db, String(task.id), now, opsScope);
         } catch (err) {
           console.info("trackManualAssignment failed after task claim", { taskId: task.id, error: err instanceof Error ? err.message : String(err) });
           throw err;
@@ -874,7 +882,7 @@ export async function handleRequest(
       if (!canViewMaintenanceInventory(actor)) {
         throw new ApiError(403, "FORBIDDEN", "Maintenance inventory is visible only to Maintenance, Accounts, HM, Admin, and Superuser.");
       }
-      return json(request, { items: await listMaintenanceInventory(db) });
+      return json(request, { items: await listMaintenanceInventory(db, opsScope) });
     }
     if (method === "POST" && path === "/api/maintenance/inventory") {
       const body = await readJson<{
@@ -888,7 +896,7 @@ export async function handleRequest(
         location?: string;
       }>(request);
       const adminMode = body.adminMode === true || request.headers.get("x-admin-mode") === "true";
-      return json(request, { item: await createMaintenanceInventoryItem(db, actor, adminMode, body, now) }, 201);
+      return json(request, { item: await createMaintenanceInventoryItem(db, actor, adminMode, body, now, opsScope) }, 201);
     }
     const invPatchMatch = /^\/api\/maintenance\/inventory\/([^/]+)$/.exec(path);
     if (method === "PATCH" && invPatchMatch) {
@@ -901,7 +909,7 @@ export async function handleRequest(
       }>(request);
       const adminMode = body.adminMode === true || request.headers.get("x-admin-mode") === "true";
       return json(request, {
-        item: await updateMaintenanceInventoryItem(db, actor, adminMode, decodeURIComponent(invPatchMatch[1]), body, now),
+        item: await updateMaintenanceInventoryItem(db, actor, adminMode, decodeURIComponent(invPatchMatch[1]), body, now, opsScope),
       });
     }
     if (method === "POST" && path === "/api/maintenance/purchase-requests") {
@@ -916,12 +924,12 @@ export async function handleRequest(
       if (!canViewMaintenanceTeamTools(actor)) {
         throw new ApiError(403, "FORBIDDEN", "Maintenance item requests are available only to the Maintenance team, HM, Admin, and Superuser.");
       }
-      return json(request, { purchaseRequest: await createPurchaseRequest(db, actor, body, now) }, 201);
+      return json(request, { purchaseRequest: await createPurchaseRequest(db, actor, body, now, opsScope) }, 201);
     }
 
     // Linen Vendor Management
     if (method === "GET" && (path === "/api/linen/batches" || path === "/api/operations/linen/batches")) {
-      return json(request, { batches: await listLinenVendorBatches(db, actor) });
+      return json(request, { batches: await listLinenVendorBatches(db, actor, opsScope) });
     }
     if (method === "POST" && (path === "/api/linen/batches" || path === "/api/operations/linen/batches")) {
       const body = await readJson<{
@@ -930,7 +938,7 @@ export async function handleRequest(
         sentDate: string;
         sentItems: Record<string, number>;
       }>(request);
-      return json(request, { batch: await createLinenVendorBatch(db, actor, body, now) }, 201);
+      return json(request, { batch: await createLinenVendorBatch(db, actor, body, now, opsScope) }, 201);
     }
     const linenReturnMatch = /^\/api\/(?:operations\/)?linen\/batches\/([^/]+)\/return$/.exec(path);
     if (method === "POST" && linenReturnMatch) {
@@ -941,7 +949,7 @@ export async function handleRequest(
         invoiceNo?: string;
         invoiceAmount?: number;
       }>(request);
-      return json(request, { batch: await recordLinenVendorReturn(db, actor, decodeURIComponent(linenReturnMatch[1]), body, now) });
+      return json(request, { batch: await recordLinenVendorReturn(db, actor, decodeURIComponent(linenReturnMatch[1]), body, now, opsScope) });
     }
 
     // eZee PMS Reconciliation Worklist
@@ -950,22 +958,45 @@ export async function handleRequest(
       return json(request, { items: await listEzeeReconciliation(db, actor, { status }) });
     }
 
+    if (method === "GET" && path === "/api/maintenance/tickets") {
+      return json(request, { tickets: await listMaintenanceTickets(db, actor, opsScope) });
+    }
+    if (method === "POST" && path === "/api/maintenance/tickets") {
+      const body = await readJson<Record<string, unknown>>(request);
+      return json(request, { ticket: await createMaintenanceTicket(db, actor, body, now, opsScope) }, 201);
+    }
+    const ticketResolveMatch = /^\/api\/maintenance\/tickets\/([^/]+)\/resolve$/.exec(path);
+    if (method === "POST" && ticketResolveMatch) {
+      return json(request, { ticket: await resolveMaintenanceTicket(db, actor, decodeURIComponent(ticketResolveMatch[1]), now, opsScope) });
+    }
+    if (method === "GET" && path === "/api/guest-requests") {
+      return json(request, { guestRequests: await listGuestRequests(db, actor, opsScope) });
+    }
+    if (method === "POST" && path === "/api/guest-requests") {
+      const body = await readJson<Record<string, unknown>>(request);
+      return json(request, { guestRequest: await createGuestRequest(db, actor, body, now, opsScope) }, 201);
+    }
+    const guestCompleteMatch = /^\/api\/guest-requests\/([^/]+)\/complete$/.exec(path);
+    if (method === "POST" && guestCompleteMatch) {
+      return json(request, { guestRequest: await completeGuestRequest(db, actor, decodeURIComponent(guestCompleteMatch[1]), now, opsScope) });
+    }
+
     // Lost & Found
     if (method === "GET" && (path === "/api/lost-and-found" || path === "/api/operations/lost-found")) {
-      return json(request, { items: await listLostAndFoundMasked(db) });
+      return json(request, { items: await listLostAndFoundMasked(db, opsScope) });
     }
     if (method === "POST" && (path === "/api/lost-and-found" || path === "/api/operations/lost-found")) {
       const body = await readJson<{ roomNumber?: string; itemDescription?: string; description?: string }>(request);
-      return json(request, { item: await createLostAndFoundItem(db, actor, body, now) }, 201);
+      return json(request, { item: await createLostAndFoundItem(db, actor, body, now, opsScope) }, 201);
     }
     const lfClaimMatch = /^\/api\/(?:lost-and-found|operations\/lost-found)\/([^/]+)\/claim$/.exec(path);
     if (method === "POST" && lfClaimMatch) {
       const body = await readJson<{ claimantName: string; claimantIdFull?: string; notes?: string }>(request);
-      return json(request, { item: await claimLostAndFoundItem(db, actor, decodeURIComponent(lfClaimMatch[1]), body, now) });
+      return json(request, { item: await claimLostAndFoundItem(db, actor, decodeURIComponent(lfClaimMatch[1]), body, now, opsScope) });
     }
     const lfDetailMatch = /^\/api\/(?:lost-and-found|operations\/lost-found)\/([^/]+)$/.exec(path);
     if (method === "GET" && lfDetailMatch) {
-      return json(request, { item: await getLostAndFoundDetail(db, actor, decodeURIComponent(lfDetailMatch[1])) });
+      return json(request, { item: await getLostAndFoundDetail(db, actor, decodeURIComponent(lfDetailMatch[1]), opsScope) });
     }
 
     // Attachments (MC Proof Upload & Authorized Download)
@@ -985,7 +1016,7 @@ export async function handleRequest(
         throw new ApiError(403, "FORBIDDEN", "Only Hotel Manager, Admin, or Superuser may access the Daily Owner KPI Dashboard.");
       }
       const date = url.searchParams.get("date") ?? undefined;
-      return json(request, await getDailyOwnerKpiDashboard(db, date));
+      return json(request, await getDailyOwnerKpiDashboard(db, date, opsScope));
     }
 
     // Reports & Exports (Operational Hours ONLY — zero payroll)
@@ -1087,7 +1118,7 @@ export async function handleRequest(
     if (method === "POST" && path === "/api/sync") {
       const body = await readJson<SyncOpInput>(request);
       const idempotencyKey = request.headers.get("idempotency-key") ?? body.clientOpId;
-      const res = await processSyncOp(db, actor, { ...body, clientOpId: idempotencyKey }, now);
+      const res = await processSyncOp(db, actor, { ...body, clientOpId: idempotencyKey }, now, opsScope);
       return json(request, res, res.status === "conflict" ? 409 : 200);
     }
 

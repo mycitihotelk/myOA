@@ -31,12 +31,16 @@ async function fixture() {
   await mk("fw-hm", "hm", "Management", { mobile: "+60128881002", name: "Hotel Manager" });
   await mk("fw-hk-hod", "hod", "Housekeeping", { mobile: "+60128881003", name: "HK Manager" });
   await mk("fw-hk", "staff", "Housekeeping", { mobile: "+60128881004", name: "HK Staff", nickname: "Ayu" });
+  await mk("fw-fo", "staff", "Front Office", { mobile: "+60128881005", name: "FO Staff" });
+  await mk("fw-mt", "hod", "Maintenance", { mobile: "+60128881006", name: "MT Manager" });
   const tokenOf = async (mobile) => (await loginWithMobile(db, mobile, "Password!123", NOW)).token;
   const tokens = {
     su: await tokenOf("+60128881001"),
     hm: await tokenOf("+60128881002"),
     hkHod: await tokenOf("+60128881003"),
     hk: await tokenOf("+60128881004"),
+    fo: await tokenOf("+60128881005"),
+    mt: await tokenOf("+60128881006"),
   };
   return { db, sqlite, tokens };
 }
@@ -232,6 +236,254 @@ await runTest("unported routes keep existing health CORS and login cookie behavi
   const cookie = login.headers.get("set-cookie") || "";
   assert.match(cookie, /myoa_session=/);
   assert.match(cookie, /HttpOnly/);
+  f.sqlite.close();
+});
+
+async function seedRoom(db, room, tenantId) {
+  await db.run(
+    "INSERT INTO rooms(room_number,tenant_id,floor,room_type,occupancy_status,cleanliness_status,inspection_status,block_status,maintenance_status,updated_at) VALUES(?,?,1,'Standard','vacant','dirty','pending','none','ok',?)",
+    [room, tenantId, NOW.toISOString()],
+  );
+}
+
+function tenantApp(f, tenantId, eventBus) {
+  const sql = createSqlAdapterFromSqlDatabase(f.db);
+  return createOpsApp({
+    sql,
+    db: f.db,
+    eventBus: eventBus ?? createInMemoryEventBus(),
+    now: NOW,
+    resolveContext: async ({ request, db }) => {
+      const auth = request.headers.get("authorization") ?? "";
+      const token = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+      const me = await handleRequest(db, new Request("https://myoa.local/api/auth/me", {
+        headers: { authorization: "Bearer " + token },
+      }), {}, NOW);
+      if (me.status !== 200) return null;
+      const body = await me.json();
+      return requestContextFromSessionUser(body.user, { tenantId, propertyId: tenantId + "-kl" });
+    },
+  });
+}
+
+await runTest("ported HK linen maintenance PCI guest-request routes work under Skyshot /ops prefix", async () => {
+  const f = await fixture();
+  await seedRoom(f.db, "101", "skyshot-tenant");
+  const sql = createSqlAdapterFromSqlDatabase(f.db);
+  const eventBus = createInMemoryEventBus();
+  const ops = createOpsApp({
+    sql,
+    db: f.db,
+    eventBus,
+    now: NOW,
+    resolveContext: async ({ request, db }) => {
+      const auth = request.headers.get("authorization") ?? "";
+      const token = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+      const me = await handleRequest(db, new Request("https://myoa.local/api/auth/me", {
+        headers: { authorization: "Bearer " + token },
+      }), {}, NOW);
+      if (me.status !== 200) return null;
+      const body = await me.json();
+      return requestContextFromSessionUser(body.user, { tenantId: "skyshot-tenant", propertyId: "skyshot-property" });
+    },
+  });
+  const parent = new Hono();
+  parent.route("/ops", ops);
+
+  const rooms = await parent.request("https://skyshot.local/ops/api/rooms", {
+    headers: { authorization: "Bearer " + f.tokens.hkHod },
+  });
+  assert.equal(rooms.status, 200);
+  const roomsBody = await rooms.json();
+  assert.equal(roomsBody.rooms.length, 1);
+  assert.equal(roomsBody.rooms[0].room_number, "101");
+  assert.equal(roomsBody.rooms[0].tenant_id, undefined);
+
+  const assigned = await parent.request("https://skyshot.local/ops/api/rooms/101/assign", {
+    method: "POST",
+    headers: { authorization: "Bearer " + f.tokens.hkHod, "content-type": "application/json" },
+    body: JSON.stringify({ action: "assign", assigneeUid: "fw-hk" }),
+  });
+  assert.equal(assigned.status, 200);
+
+  const linen = await parent.request("https://skyshot.local/ops/api/linen/batches", {
+    method: "POST",
+    headers: { authorization: "Bearer " + f.tokens.hkHod, "content-type": "application/json" },
+    body: JSON.stringify({ vendorName: "Sky Linen", manifestNo: "SKY-1", sentDate: "2026-12-20", sentItems: { "B.towel": 4 } }),
+  });
+  assert.equal(linen.status, 201);
+
+  const pci = await parent.request("https://skyshot.local/ops/api/pci", {
+    method: "POST",
+    headers: { authorization: "Bearer " + f.tokens.fo, "content-type": "application/json" },
+    body: JSON.stringify({ room: "101" }),
+  });
+  assert.equal(pci.status, 201);
+
+  const guest = await parent.request("https://skyshot.local/ops/api/guest-requests", {
+    method: "POST",
+    headers: { authorization: "Bearer " + f.tokens.fo, "content-type": "application/json" },
+    body: JSON.stringify({ roomNumber: "101", category: "towels", details: "Need two extra towels", priority: "normal" }),
+  });
+  assert.equal(guest.status, 201);
+
+  const ticket = await parent.request("https://skyshot.local/ops/api/maintenance/tickets", {
+    method: "POST",
+    headers: { authorization: "Bearer " + f.tokens.mt, "content-type": "application/json" },
+    body: JSON.stringify({ roomNumber: "101", title: "Leaking tap", description: "Bathroom", priority: "high" }),
+  });
+  assert.equal(ticket.status, 201);
+
+  const task = await f.db.first("SELECT tenant_id FROM housekeeping_tasks WHERE room_number = ?", ["101"]);
+  assert.equal(task.tenant_id, "skyshot-tenant");
+  f.sqlite.close();
+});
+
+await runTest("tenant A cannot read or mutate tenant B housekeeping tasks, maintenance tickets, or PCI requests", async () => {
+  const f = await fixture();
+  await seedRoom(f.db, "201", "tenant-a");
+  await seedRoom(f.db, "202", "tenant-b");
+  const tenantA = tenantApp(f, "tenant-a");
+  const tenantB = tenantApp(f, "tenant-b");
+
+  const assigned = await opsCall(tenantA, "POST", "/api/rooms/201/assign", f.tokens.hkHod, { action: "assign", assigneeUid: "fw-hk" });
+  assert.equal(assigned.status, 200);
+  const assignedBody = await assigned.json();
+  const taskId = assignedBody.task.id;
+
+  const pci = await opsCall(tenantA, "POST", "/api/pci", f.tokens.fo, { room: "201" });
+  assert.equal(pci.status, 201);
+  const pciBody = await pci.json();
+
+  const ticket = await opsCall(tenantA, "POST", "/api/maintenance/tickets", f.tokens.mt, {
+    roomNumber: "201",
+    title: "AC fault",
+    description: "No cooling",
+    priority: "urgent",
+  });
+  assert.equal(ticket.status, 201);
+  const ticketBody = await ticket.json();
+
+  const roomsB = await opsCall(tenantB, "GET", "/api/rooms", f.tokens.hkHod);
+  const roomsBBody = await roomsB.json();
+  assert.equal(roomsBBody.rooms.some((r) => r.room_number === "201"), false);
+  assert.equal(roomsBBody.rooms.some((r) => r.room_number === "202"), true);
+
+  const claimB = await opsCall(tenantB, "POST", "/api/housekeeping/tasks/" + taskId + "/claim", f.tokens.hk);
+  assert.equal(claimB.status, 404);
+
+  const pciListB = await opsCall(tenantB, "GET", "/api/pci", f.tokens.hkHod);
+  const pciListBBody = await pciListB.json();
+  assert.equal(pciListBBody.active.length, 0);
+
+  const pciPatchB = await opsCall(tenantB, "PATCH", "/api/pci/" + pciBody.pci.id, f.tokens.hk, { action: "start" });
+  assert.equal(pciPatchB.status, 404);
+
+  const ticketsB = await opsCall(tenantB, "GET", "/api/maintenance/tickets", f.tokens.mt);
+  const ticketsBBody = await ticketsB.json();
+  assert.equal(ticketsBBody.tickets.length, 0);
+
+  const resolveB = await opsCall(tenantB, "POST", "/api/maintenance/tickets/" + ticketBody.ticket.id + "/resolve", f.tokens.mt);
+  assert.equal(resolveB.status, 404);
+
+  const taskRow = await f.db.first("SELECT claimed_by, tenant_id FROM housekeeping_tasks WHERE id = ?", [taskId]);
+  assert.equal(taskRow.tenant_id, "tenant-a");
+  assert.equal(taskRow.claimed_by, "fw-hk");
+  f.sqlite.close();
+});
+
+await runTest("OpsEventBus receives versioned HK PCI maintenance and guest-request events after DB commit", async () => {
+  const f = await fixture();
+  await seedRoom(f.db, "301", "myciti");
+  const sql = createSqlAdapterFromSqlDatabase(f.db);
+  const eventBus = createInMemoryEventBus();
+  const app = createOpsApp({ sql, db: f.db, eventBus, now: NOW });
+
+  const assigned = await opsCall(app, "POST", "/api/rooms/301/assign", f.tokens.hkHod, { action: "assign", assigneeUid: "fw-hk" });
+  assert.equal(assigned.status, 200);
+  const assignedBody = await assigned.json();
+  const taskId = assignedBody.task.id;
+  const assignedEvent = eventBus.published.find((e) => e.topic === "room.assigned");
+  assert.ok(assignedEvent);
+  assert.equal(assignedEvent.version, 1);
+  assert.equal(assignedEvent.tenantId, "myciti");
+  assert.equal(assignedEvent.propertyId, "myciti-kl");
+  assert.match(assignedEvent.idempotencyKey, /^room\.assigned:myciti:/);
+  const taskAfterAssign = await f.db.first("SELECT status, claimed_by FROM housekeeping_tasks WHERE id = ?", [taskId]);
+  assert.equal(taskAfterAssign.claimed_by, "fw-hk");
+
+  const started = await opsCall(app, "POST", "/api/rooms/301/assign", f.tokens.hkHod, { action: "start" });
+  assert.equal(started.status, 200);
+  const startedEvent = eventBus.published.find((e) => e.topic === "cleaning.started");
+  assert.ok(startedEvent);
+  assert.equal(startedEvent.version, 1);
+  assert.match(startedEvent.idempotencyKey, /^cleaning\.started:myciti:/);
+  const taskAfterStart = await f.db.first("SELECT status FROM housekeeping_tasks WHERE id = ?", [taskId]);
+  assert.equal(taskAfterStart.status, "in_progress");
+
+  const finished = await opsCall(app, "POST", "/api/rooms/301/assign", f.tokens.hkHod, { action: "complete" });
+  assert.equal(finished.status, 200);
+  const finishedEvent = eventBus.published.find((e) => e.topic === "cleaning.finished");
+  assert.ok(finishedEvent);
+  assert.equal(finishedEvent.version, 1);
+  assert.match(finishedEvent.idempotencyKey, /^cleaning\.finished:myciti:/);
+  const taskAfterFinish = await f.db.first("SELECT status FROM housekeeping_tasks WHERE id = ?", [taskId]);
+  assert.equal(taskAfterFinish.status, "completed");
+
+  const pci = await opsCall(app, "POST", "/api/pci", f.tokens.fo, { room: "301" });
+  assert.equal(pci.status, 201);
+  const pciBody = await pci.json();
+  const pciRequested = eventBus.published.find((e) => e.topic === "pci.requested");
+  assert.ok(pciRequested);
+  assert.equal(pciRequested.idempotencyKey, "pci.requested:myciti:" + pciBody.pci.id);
+  const pciRow = await f.db.first("SELECT status FROM pci_requests WHERE id = ?", [pciBody.pci.id]);
+  assert.equal(pciRow.status, "waiting");
+
+  const pciDone = await opsCall(app, "PATCH", "/api/pci/" + pciBody.pci.id, f.tokens.hk, { action: "complete", outcome: "all_ok" });
+  assert.equal(pciDone.status, 200);
+  const pciCompleted = eventBus.published.find((e) => e.topic === "pci.completed");
+  assert.ok(pciCompleted);
+  assert.equal(pciCompleted.idempotencyKey, "pci.completed:myciti:" + pciBody.pci.id);
+  const pciAfter = await f.db.first("SELECT status FROM pci_requests WHERE id = ?", [pciBody.pci.id]);
+  assert.equal(pciAfter.status, "completed");
+
+  const ticket = await opsCall(app, "POST", "/api/maintenance/tickets", f.tokens.mt, {
+    roomNumber: "301",
+    title: "Broken lamp",
+    description: "Desk lamp",
+    priority: "normal",
+  });
+  assert.equal(ticket.status, 201);
+  const ticketBody = await ticket.json();
+  const resolved = await opsCall(app, "POST", "/api/maintenance/tickets/" + ticketBody.ticket.id + "/resolve", f.tokens.mt);
+  assert.equal(resolved.status, 200);
+  const maintDone = eventBus.published.find((e) => e.topic === "maintenance.done");
+  assert.ok(maintDone);
+  assert.match(maintDone.idempotencyKey, /^maintenance\.done:myciti:/);
+  const ticketAfter = await f.db.first("SELECT status FROM maintenance_tickets WHERE id = ?", [ticketBody.ticket.id]);
+  assert.equal(ticketAfter.status, "resolved");
+
+  const guest = await opsCall(app, "POST", "/api/guest-requests", f.tokens.fo, {
+    roomNumber: "301",
+    category: "amenities",
+    details: "Need soap",
+    priority: "normal",
+  });
+  assert.equal(guest.status, 201);
+  const guestBody = await guest.json();
+  const guestCreated = eventBus.published.find((e) => e.topic === "guest_request.created" && e.payload.requestId === guestBody.guestRequest.id);
+  assert.ok(guestCreated);
+  assert.equal(guestCreated.idempotencyKey, "guest_request.created:myciti:" + guestBody.guestRequest.id);
+  const guestRow = await f.db.first("SELECT status FROM guest_requests WHERE id = ?", [guestBody.guestRequest.id]);
+  assert.equal(guestRow.status, "open");
+
+  const guestDone = await opsCall(app, "POST", "/api/guest-requests/" + guestBody.guestRequest.id + "/complete", f.tokens.fo);
+  assert.equal(guestDone.status, 200);
+  const guestCompleted = eventBus.published.find((e) => e.topic === "guest_request.completed");
+  assert.ok(guestCompleted);
+  assert.match(guestCompleted.idempotencyKey, /^guest_request\.completed:myciti:/);
+  const guestAfter = await f.db.first("SELECT status FROM guest_requests WHERE id = ?", [guestBody.guestRequest.id]);
+  assert.equal(guestAfter.status, "completed");
   f.sqlite.close();
 });
 
