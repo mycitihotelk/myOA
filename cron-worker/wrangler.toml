@@ -1,0 +1,7 @@
+name = "myoa-cron-worker"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+[triggers]
+crons = ["*/5 * * * *"]

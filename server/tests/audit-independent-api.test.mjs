@@ -1,0 +1,218 @@
+// MyOA independent regression: only synthetic in-memory SQLite; deterministic clock.
+import fs from 'node:fs';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import assert from 'node:assert/strict';
+const root=path.resolve(process.argv[2]||'.');
+const out=process.argv[3]||'independent-api-results.json';
+const mod=async n=>import(pathToFileURL(path.join(root,'myoa/server/src',n+'.ts')).href);
+const {openMigratedSqlite}=await mod('local-server');
+const {handleRequest}=await mod('router');
+const {createSession,hashPassword}=await mod('auth');
+const {HOTEL_LAT,HOTEL_LNG}=await mod('attendance-clock');
+const {sha256Hex,wrapD1}=await mod('db');
+const {appendAuditLog,verifyAuditChain}=await mod('audit-log');
+const {getCycleBounds}=await mod('rosters');
+const {createBackupSnapshot}=await mod('backup-restore');
+const {runCronTick}=await mod('cron');
+const now=new Date('2026-12-20T01:00:00Z'), stamp=now.toISOString();
+const geo={lat:HOTEL_LAT,lng:HOTEL_LNG,accuracyM:10,isMocked:false};
+const password='Synthetic-Only-1', hash=await hashPassword(password);
+const personas=[
+ ['su','superuser',''],['admin','admin',''],['hm','hm','Management'],['hr','hr','HR'],
+ ['hk-hod','hod','Housekeeping'],['fo-hod','hod','Front Office'],['mt-hod','hod','Maintenance'],
+ ['hk-super','supervisor','Housekeeping'],['hk','staff','Housekeeping'],['hk2','staff','Housekeeping'],
+ ['night','staff','Housekeeping'],['fo','staff','Front Office'],['mt','staff','Maintenance']
+];
+async function fixture(){
+ const {db,sqlite}=openMigratedSqlite();const tokens={};
+ for(let i=0;i<personas.length;i++){
+  const [uid,role,dept]=personas[i];
+  await db.run('INSERT INTO users(uid,staff_code,name,mobile,role,department,account_ready,password_hash,default_shift_code,pattern,al_entitlement,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?,?,?,?,?)',[uid,'TEST-'+uid,uid,'6019000'+String(i).padStart(4,'0'),role,dept,hash,'DAY','WWWWWRR',8,stamp,stamp]);
+  tokens[uid]=(await createSession(db,uid,now)).token;
+ }
+ await db.run("INSERT INTO shifts(code,name,department,start_time,end_time,break_minutes,created_at,updated_at) VALUES('DAY','Day','','09:00','18:00',60,?,?)",[stamp,stamp]);
+ await db.run("INSERT INTO rooms(room_number,floor,room_type,occupancy_status,cleanliness_status,inspection_status,block_status,maintenance_status,updated_at) VALUES('101',1,'Standard','occupied','dirty','pending','ooo','blocked',?)",[stamp]);
+ await db.run("INSERT INTO housekeeping_tasks(id,room_number,task_type,status,claimed_by,created_at,updated_at) VALUES('job','101','checkout','claimed','hk',?,?)",[stamp,stamp]);
+ await db.run("INSERT INTO guest_requests(id,room_number,category,details,created_by,created_at,updated_at) VALUES('guest','101','towels','synthetic','fo',?,?)",[stamp,stamp]);
+ await db.run("INSERT INTO maintenance_tickets(id,room_number,title,reported_by,blocks_room,created_at,updated_at) VALUES('ticket','101','synthetic','mt',1,?,?)",[stamp,stamp]);
+ await db.run("INSERT INTO lost_and_found(id,room_number,item_description,found_by,found_at,claimant_name,claimant_id_full,created_at,updated_at) VALUES('lf','101','synthetic','hk',?,'Synthetic Claimant','TEST-ID-1234',?,?)",[stamp,stamp,stamp]);
+ await db.run("INSERT INTO clock_failures(id,uid,action,attempted_at,lat,lng,reason_code,reason_message) VALUES('fail','fo','in',?,1,2,'TEST','synthetic')",[stamp]);
+ const req=async(who,method,url,body,at=now,extra={})=>{
+  const headers={...extra}; if(who) headers.authorization='Bearer '+tokens[who];
+  if(body!==undefined)headers['content-type']='application/json';
+  const r=await handleRequest(db,new Request('http://audit.invalid'+url,{method,headers,body:body===undefined?undefined:JSON.stringify(body)}),{cronSecret:'synthetic-cron',ezeeSyncToken:'synthetic-ezee'},at);
+  const raw=await r.text(); let data;try{data=JSON.parse(raw)}catch{data=raw}return {status:r.status,data,headers:Object.fromEntries(r.headers)};
+ };
+ const post=(who,url,body,at=now,extra={})=>req(who,'POST',url,body,at,extra);
+ const get=(who,url,at=now)=>req(who,'GET',url,undefined,at);
+ const patch=(who,url,body,at=now)=>req(who,'PATCH',url,body,at);
+ const seedLedger=async(uid='hk',date='2026-12-20',id='ledger',hours=0,out=null)=>{
+  await db.run('INSERT INTO attendance_daily_ledger(id,uid,work_date,day_type,clock_in_at,clock_in_time,clock_out_at,normal_shift_hours,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',[id,uid,date,'W',date+'T01:00:00Z','09:00',out,hours,stamp,stamp]);
+ };
+ return {db,sqlite,tokens,req,post,get,patch,seedLedger};
+}
+const results=[];
+const ok=r=>r.status>=200&&r.status<300;
+const denied=r=>[400,401,403,409,410,422,423].includes(r.status);
+const test=async(area,name,expected,fn)=>{
+ const id='A'+String(results.length+1).padStart(3,'0');let f;
+ try{f=await fixture();const actual=await fn(f);results.push({id,area,name,expected,actual,status:JSON.stringify(actual)===JSON.stringify(expected)?'PASS':'FAIL'});}
+ catch(e){results.push({id,area,name,expected,actual:String(e?.message||e),status:'FAIL'});}
+ finally{f?.sqlite.close();}
+ const r=results.at(-1);console.log(r.status,id,area,name,JSON.stringify(r.actual));
+};
+const t=test;
+const userBody={name:'Synthetic new',mobile:'60191110000',role:'staff',department:'Housekeeping',password};
+const range='?from=2026-12-01&to=2026-12-31';
+const ot={workDate:'2026-12-20',startTime:'19:00',endTime:'21:00'};
+const lv={leaveType:'AL',startDate:'2026-12-21',endDate:'2026-12-21',days:1};
+const sync=(id='sync1',patch={})=>({clientOpId:id,entityType:'room',entityId:'101',operation:'update_status',expectedVersion:1,payload:{cleanlinessStatus:'clean'},...patch});
+const lock=async f=>f.post('hr','/api/month-locks',{periodKey:'2026-12'});
+await t('Auth','Unauthenticated user list denied',401,async f=>(await f.get(null,'/api/users')).status);
+for(const [uid,role,dept] of personas) await t('Role identity','Session maps '+uid+' role and department',[role,dept],async f=>{let r=await f.get(uid,'/api/auth/me');return [r.data.user?.role,r.data.user?.department]});
+await t('Auth','Staff cannot create account',403,async f=>(await f.post('hk','/api/users',userBody)).status);
+await t('Auth','HR cannot grant Admin role',403,async f=>(await f.post('hr','/api/users',{...userBody,role:'admin'})).status);
+await t('Auth','HR cannot reset Superuser password',403,async f=>(await f.post('hr','/api/password-resets',{uid:'su'})).status);
+await t('Auth','Admin cannot downgrade owner Superuser without dedicated authority',403,async f=>(await f.patch('admin','/api/users/su',{role:'staff',department:'Housekeeping'})).status);
+await t('Auth','Deactivate revokes session',401,async f=>{await f.patch('admin','/api/users/hk',{active:false});return (await f.get('hk','/api/auth/me')).status});
+await t('Auth','Forced password change prevents protected write',403,async f=>{await f.db.run("UPDATE users SET must_change_password=1 WHERE uid='hk'");return (await f.post('hk','/api/leave',lv)).status});
+await t('Auth','Password change revokes other session',401,async f=>{let other=(await createSession(f.db,'hk',now)).token;await f.post('hk','/api/auth/change-password',{currentPassword:password,newPassword:'Different-123'});f.tokens.hk=other;return (await f.get('hk','/api/auth/me')).status});
+await t('Auth','Second reset invalidates previous pending reset',true,async f=>{let a=await f.post('hr','/api/password-resets',{uid:'hk'});await f.post('hr','/api/password-resets',{uid:'hk'});return denied(await f.post(null,'/api/password-resets/complete',{token:a.data.token,newPassword:'Different-123'}));});
+await t('Auth','Malformed login body gets 4xx, not internal error',true,async f=>denied(await f.post(null,'/api/auth/login',null)));
+await t('Auth','Mobile must meet valid shape',true,async f=>denied(await f.post('admin','/api/users',{...userBody,mobile:'1'})));
+await t('Auth','Production session cookie includes Secure',true,async f=>{let r=await f.post(null,'/api/auth/login',{identifier:'TEST-hk',password});return /; Secure/i.test(r.headers['set-cookie']||'')});
+await t('Auth','Deactivated invite target cannot be reactivated by old link',true,async f=>{await f.post('admin','/api/users',{...userBody,uid:'invitee',password:undefined});let a=await f.post('hr','/api/invites',{uid:'invitee'});await f.patch('admin','/api/users/invitee',{active:false});return denied(await f.post(null,'/api/invites/accept',{token:a.data.token,password}));});
+await t('Authorization','Staff list self only',['hk'],async f=>(await f.get('hk','/api/users')).data.users.map(x=>x.uid));
+await t('Authorization','HK HOD user list HK only',true,async f=>(await f.get('hk-hod','/api/users')).data.users.every(x=>x.department==='Housekeeping'));
+await t('Authorization','Staff cannot read colleague leave balances',403,async f=>(await f.get('hk','/api/leave/balances?uid=fo')).status);
+await t('Authorization','Staff cannot read same-department attendance register',403,async f=>(await f.get('hk','/api/reports/register/hk2'+range)).status);
+await t('Authorization','HK HOD cannot read FO attendance register',403,async f=>(await f.get('hk-hod','/api/reports/register/fo'+range)).status);
+await t('Authorization','Staff cannot read all failed GPS punch details',403,async f=>(await f.get('hk','/api/attendance/failures')).status);
+await t('Authorization','Staff cannot read owner KPI dashboard',403,async f=>(await f.get('hk','/api/dashboard/owner-kpi')).status);
+await t('Authorization','Maintenance HOD should not see guest full claimant ID',false,async f=>Boolean((await f.get('mt-hod','/api/lost-and-found/lf')).data.item?.claimant_id_full));
+await t('Authorization','Masked lost-and-found list omits full ID',false,async f=>Object.hasOwn((await f.get('hk','/api/lost-and-found')).data.items[0],'claimant_id_full'));
+await t('Authorization','Staff cannot export backup',403,async f=>(await f.get('hk','/api/backup/export')).status);
+await t('Authorization','HK HOD cannot edit FO shift definition',403,async f=>(await f.post('hk-hod','/api/shifts',{code:'FO',name:'FO',department:'Front Office',startTime:'08:00',endTime:'17:00'})).status);
+await t('Authorization','Staff cannot change settings',403,async f=>(await f.req('hk','PUT','/api/settings',{key:'late_grace_minutes',value:100})).status);
+await t('Authorization','Supervisor cannot create team OT',403,async f=>(await f.post('hk-super','/api/ot',{...ot,targetUid:'hk'})).status);
+await t('Authorization','HK HOD cannot create FO OT',403,async f=>(await f.post('hk-hod','/api/ot',{...ot,targetUid:'fo'})).status);
+await t('Attendance','Admin cannot clock',403,async f=>(await f.post('admin','/api/attendance/clock',{action:'in',geo})).status);
+await t('Attendance','Missing location saved & flagged for HOD review (Q6=B)',true,async f=>{let r=await f.post('hk','/api/attendance/clock',{action:'in',geo:{}});return r.status===200&&r.data.gpsFlagged===true&&r.data.flags.includes('gps_missing')});
+await t('Attendance','Mocked provider saved & flagged for HOD review (Q6=B)',true,async f=>{let r=await f.post('hk','/api/attendance/clock',{action:'in',geo:{...geo,isMocked:true}});return r.status===200&&r.data.gpsFlagged===true&&r.data.flags.includes('mock_provider')});
+await t('Attendance','Missing accuracy saved & flagged for HOD review (Q6=B)',true,async f=>{let r=await f.post('hk','/api/attendance/clock',{action:'in',geo:{lat:geo.lat,lng:geo.lng}});return r.status===200&&r.data.gpsFlagged===true&&r.data.flags.includes('missing_gps_accuracy')});
+await t('Attendance','Outside geofence saved & flagged for HOD review (Q6=B)',true,async f=>{let r=await f.post('hk','/api/attendance/clock',{action:'in',geo:{...geo,lat:geo.lat+0.1}});return r.status===200&&r.data.gpsFlagged===true&&r.data.flags.includes('outside_geofence')});
+await t('Attendance','Normal in/out deducts 60min break',8,async f=>{await f.post('hk','/api/attendance/clock',{action:'in',geo});return (await f.post('hk','/api/attendance/clock',{action:'out',geo},new Date('2026-12-20T10:00:00Z'))).data.ledger?.normal_shift_hours});
+await t('Attendance','Duplicate clock-in blocked',409,async f=>{await f.post('hk','/api/attendance/clock',{action:'in',geo});return (await f.post('hk','/api/attendance/clock',{action:'in',geo})).status});
+await t('Attendance','Clock before employment start blocked',true,async f=>{await f.db.run("UPDATE users SET attendance_starts_from='2027-01-01' WHERE uid='hk'");return denied(await f.post('hk','/api/attendance/clock',{action:'in',geo}));});
+await t('Attendance','Ordinary clock-in with approved full-day leave blocked/reviewed',true,async f=>{await f.db.run("INSERT INTO leave_requests (id,uid,department,leave_type,start_date,end_date,days,status,reason,created_at,updated_at) VALUES ('lv-sun','hk','Housekeeping','AL','2026-12-20','2026-12-20',1,'approved','sunday fixture',?,?)",[stamp,stamp]);let r=await f.post('hk','/api/attendance/clock',{action:'in',geo});return denied(r)||r.data.flags?.includes('approved_leave_conflict')===true});
+await t('Attendance','Invalid adjustment hours rejected',true,async f=>{await f.seedLedger();return denied(await f.patch('hk-hod','/api/attendance/ledger/ledger',{normalShiftHours:99,verifiedOtHours:-5,reason:'test'}))});
+await t('Attendance','Manual adjust refuses cross department',403,async f=>{await f.seedLedger('fo');return (await f.patch('hk-hod','/api/attendance/ledger/ledger',{normalShiftHours:8,reason:'test'})).status});
+await t('Attendance','Manual adjust requires reason',400,async f=>{await f.seedLedger();return (await f.patch('hk-hod','/api/attendance/ledger/ledger',{normalShiftHours:8})).status});
+await t('Attendance','HOD cannot approve own time adjustment',403,async f=>{await f.seedLedger('hk-hod');return (await f.patch('hk-hod','/api/attendance/ledger/ledger',{normalShiftHours:99,reason:'self'})).status});
+await t('Attendance','Unscheduled pre/post shift time not silently normal hours',true,async f=>{await f.db.run("UPDATE users SET pattern='WWWWWWW' WHERE uid='hk'");await f.post('hk','/api/attendance/clock',{action:'in',geo},new Date('2026-12-20T00:00:00Z'));let r=await f.post('hk','/api/attendance/clock',{action:'out',geo},new Date('2026-12-20T12:00:00Z'));return r.data.ledger?.normal_shift_hours<=8});
+await t('Roster','Invalid time and oversized break rejected',true,async f=>denied(await f.post('hr','/api/shifts',{code:'BAD',name:'Bad',department:'Housekeeping',startTime:'99:99',endTime:'88:88',breakMinutes:900})));
+await t('Roster','Invalid month 13 rejected',true,async f=>{try{getCycleBounds('2026-13');return false}catch{return true}});
+await t('Roster','Impossible roster day rejected',true,async f=>denied(await f.post('hk-hod','/api/rosters/draft',{uid:'hk',yearMonth:'2026-12',days:{'2026-12-99':{dayType:'BOGUS',shiftCode:'MISSING'}}})));
+await t('Roster','Cross department draft rejected',403,async f=>(await f.post('hk-hod','/api/rosters/draft',{uid:'fo',yearMonth:'2026-12',days:{'2026-12-20':{dayType:'W'}}})).status);
+await t('Roster','Draft alone not counted as worked',0,async f=>{await f.post('hk-hod','/api/rosters/draft',{uid:'hk',yearMonth:'2026-12',days:{'2026-12-20':{dayType:'W',shiftCode:'DAY'}}});return (await f.get('hk','/api/reports/operational-hours'+range)).data.rows[0].daysWorked});
+await t('Month lock','Locked normal punch denied',423,async f=>{await lock(f);return (await f.post('hk','/api/attendance/clock',{action:'in',geo})).status});
+await t('Month lock','Locked manual adjustment denied',423,async f=>{await f.seedLedger();await lock(f);return (await f.patch('hr','/api/attendance/ledger/ledger',{normalShiftHours:8,reason:'test'})).status});
+await t('Month lock','Closed-period roster edit blocked',423,async f=>{await lock(f);return (await f.post('hk-hod','/api/rosters/draft',{uid:'hk',yearMonth:'2026-12',days:{'2026-12-20':{dayType:'W'}}})).status});
+await t('Month lock','Closed-period leave application blocked',423,async f=>{await lock(f);return (await f.post('hk','/api/leave',lv)).status});
+await t('Month lock','Closed-period leave approval blocked',423,async f=>{let a=await f.post('hk','/api/leave',lv);await lock(f);return (await f.post('hm','/api/leave/'+a.data.leave.id+'/approve',{})).status});
+await t('Month lock','Closed-period OT creation blocked',423,async f=>{await lock(f);return (await f.post('hk','/api/ot',ot)).status});
+await t('Month lock','Closed-period OT clock blocked',423,async f=>{let a=await f.post('hm','/api/ot',{...ot,targetUid:'hk'});await lock(f);return (await f.post('hk','/api/ot/'+a.data.ot.id+'/clock',{action:'ot_in',geo})).status});
+await t('Month lock','Cron must not edit frozen ledger',false,async f=>{await f.seedLedger();await lock(f);await runCronTick(f.db,new Date('2026-12-21T01:00:00Z'));return Boolean((await f.db.first("SELECT auto_closed FROM attendance_daily_ledger WHERE id='ledger'")).auto_closed)});
+await t('OT','Rest day request correctly classifies R','R',async f=>(await f.post('hk','/api/ot',ot)).data.ot?.day_type);
+await t('OT','Equal start/end must not become 24h',true,async f=>denied(await f.post('hk','/api/ot',{...ot,endTime:ot.startTime})));
+await t('OT','Invalid minute 99 rejected',true,async f=>denied(await f.post('hk','/api/ot',{...ot,startTime:'19:99'})));
+await t('OT','Invalid nonnumeric time rejected with 4xx',true,async f=>denied(await f.post('hk','/api/ot',{...ot,startTime:'nonsense'})));
+await t('OT','Overlap duplicate request rejected',true,async f=>{await f.post('hk','/api/ot',ot);return denied(await f.post('hk','/api/ot',{...ot,startTime:'20:00',endTime:'22:00'}))});
+await t('OT','Emergency requires replaced staff',400,async f=>(await f.post('hk-hod','/api/ot',{...ot,targetUid:'hk',isEmergency:true})).status);
+await t('OT','HOD cannot approve own request',403,async f=>{let a=await f.post('hk-hod','/api/ot',ot);return (await f.post('hk-hod','/api/ot/'+a.data.ot.id+'/approve',{})).status});
+await t('OT','Clock-in long before approved window is rejected',409,async f=>{let a=await f.post('hm','/api/ot',{...ot,targetUid:'hk'});let url='/api/ot/'+a.data.ot.id+'/clock';return (await f.post('hk',url,{action:'ot_in',geo},now)).status});
+await t('OT','Clock inside the 15-minute pre-window yields zero verified outside window',0,async f=>{let a=await f.post('hm','/api/ot',{...ot,targetUid:'hk'});let url='/api/ot/'+a.data.ot.id+'/clock';await f.post('hk',url,{action:'ot_in',geo},new Date('2026-12-20T10:45:00Z'));return (await f.post('hk',url,{action:'ot_out',geo},new Date('2026-12-20T10:55:00Z'))).data.ot?.verified_minutes});
+await t('OT','Unapproved punches cannot post verified hours to ledger',0,async f=>{await f.seedLedger();let a=await f.post('hk','/api/ot',ot);let url='/api/ot/'+a.data.ot.id+'/clock';await f.post('hk',url,{action:'ot_in',geo},new Date('2026-12-20T11:00:00Z'));await f.post('hk',url,{action:'ot_out',geo},new Date('2026-12-20T13:00:00Z'));return (await f.db.first("SELECT verified_ot_hours FROM attendance_daily_ledger WHERE id='ledger'")).verified_ot_hours});
+await t('OT','OT-only day counted in operational report',2,async f=>{let a=await f.post('hm','/api/ot',{...ot,targetUid:'hk'});let url='/api/ot/'+a.data.ot.id+'/clock';await f.post('hk',url,{action:'ot_in',geo},new Date('2026-12-20T11:00:00Z'));await f.post('hk',url,{action:'ot_out',geo},new Date('2026-12-20T13:00:00Z'));return (await f.get('hk','/api/reports/operational-hours'+range)).data.rows[0].totalOtHours});
+await t('OT','Other staff cannot clock an OT request',403,async f=>{let a=await f.post('hm','/api/ot',{...ot,targetUid:'hk'});return (await f.post('hk2','/api/ot/'+a.data.ot.id+'/clock',{action:'ot_in',geo})).status});
+await t('OT','Invalid action must not act as clock-out',true,async f=>{let a=await f.post('hm','/api/ot',{...ot,targetUid:'hk'});let url='/api/ot/'+a.data.ot.id+'/clock';await f.post('hk',url,{action:'ot_in',geo});return denied(await f.post('hk',url,{action:'wrong',geo},new Date('2026-12-20T02:00:00Z')))});
+await t('OT','Future date OT cannot be clocked today',true,async f=>{let a=await f.post('hm','/api/ot',{...ot,workDate:'2026-12-25',targetUid:'hk'});return denied(await f.post('hk','/api/ot/'+a.data.ot.id+'/clock',{action:'ot_in',geo}))});
+await t('Leave','MC requires evidence key',400,async f=>(await f.post('hk','/api/leave',{...lv,leaveType:'MC'})).status);
+await t('Leave','Nonexistent medical evidence key rejected',true,async f=>denied(await f.post('hk','/api/leave',{...lv,leaveType:'MC',mcR2Key:'does-not-exist'})));
+await t('Leave','Reverse date range rejected',true,async f=>denied(await f.post('hk','/api/leave',{...lv,startDate:'2026-12-23',endDate:'2026-12-21'})));
+await t('Leave','Client underdeclared 10-day leave rejected',true,async f=>denied(await f.post('hk','/api/leave',{...lv,startDate:'2026-12-21',endDate:'2026-12-31',days:0.5})));
+await t('Leave','Overlapping full-day application rejected',true,async f=>{await f.post('hk','/api/leave',lv);return denied(await f.post('hk','/api/leave',lv))});
+await t('Leave','Insufficient annual balance denied',409,async f=>(await f.post('hk','/api/leave',{...lv,days:9})).status);
+await t('Leave','Ordinary staff submits own emergency leave into HOD approval (GR-108)',[201,'pending_hod'],async f=>{const r=await f.post('hk','/api/leave',{...lv,leaveType:'EL'});return [r.status,r.data.leave?.status]});
+await t('Leave','Ordinary staff cannot submit emergency leave for another person',403,async f=>(await f.post('hk','/api/leave',{...lv,leaveType:'EL',targetUid:'hm'})).status);
+await t('Leave','Supervisor cannot approve emergency leave',403,async f=>{let a=await f.post('hk-hod','/api/leave',{...lv,targetUid:'hk',leaveType:'EL'});return (await f.post('hk-super','/api/leave/'+a.data.leave.id+'/approve',{})).status});
+await t('Leave','FO HOD cannot reject HK leave',403,async f=>{let a=await f.post('hk','/api/leave',lv);return (await f.post('fo-hod','/api/leave/'+a.data.leave.id+'/reject',{})).status});
+await t('Leave','HM cannot self-approve leave',403,async f=>{let a=await f.post('hm','/api/leave',lv);return (await f.post('hm','/api/leave/'+a.data.leave.id+'/approve',{})).status});
+await t('Leave','Already approved leave cannot be directly rejected',409,async f=>{let a=await f.post('hk','/api/leave',lv);await f.post('hk-hod','/api/leave/'+a.data.leave.id+'/approve',{});await f.post('hm','/api/leave/'+a.data.leave.id+'/approve',{});return (await f.post('hk-hod','/api/leave/'+a.data.leave.id+'/reject',{})).status});
+await t('Rooms','FO staff cannot bypass maintenance block/inspection',true,async f=>denied(await f.patch('fo','/api/rooms/101',{maintenanceStatus:'ok',blockStatus:'none',inspectionStatus:'inspected',cleanlinessStatus:'clean'})));
+await t('Rooms','HR cannot change room occupancy',403,async f=>(await f.patch('hr','/api/rooms/101',{occupancyStatus:'vacant'})).status);
+await t('Rooms','Invalid enum returns client error',true,async f=>denied(await f.patch('hm','/api/rooms/101',{occupancyStatus:'made-up'})));
+await t('Sync','Wrong department cannot resolve maintenance via offline sync',403,async f=>(await f.post('hk','/api/sync',sync('s',{entityType:'maintenance_ticket',entityId:'ticket',payload:{status:'closed'}}))).status);
+await t('Sync','Unassigned employee cannot complete claimed task',403,async f=>(await f.post('hk2','/api/sync',sync('s',{entityType:'housekeeping_task',entityId:'job',payload:{status:'completed'}}))).status);
+await t('Sync','Sequential stale version conflicts',409,async f=>{await f.post('hk','/api/sync',sync('s1'));return (await f.post('hk','/api/sync',sync('s2'))).status});
+await t('Sync','Same actor and same operation id idempotent',true,async f=>{await f.post('hk','/api/sync',sync('s1'));let r=await f.post('hk','/api/sync',sync('s1'));return r.data.idempotentReplay===true});
+await t('Sync','Different actor cannot replay another operation ID',true,async f=>{await f.post('hk','/api/sync',sync('s1'));return denied(await f.post('fo','/api/sync',sync('s1')))});
+await t('Sync','Different payload with same operation id rejected',true,async f=>{await f.post('hk','/api/sync',sync('s1'));return denied(await f.post('hk','/api/sync',sync('s1',{payload:{inspectionStatus:'inspected'}})))});
+await t('Sync','Unknown operation type rejected',true,async f=>denied(await f.post('hk','/api/sync',sync('s1',{operation:'delete'}))));
+await t('Sync','Both status fields are applied, or request rejected explicitly',true,async f=>{let r=await f.post('hk','/api/sync',sync('s1',{payload:{cleanlinessStatus:'clean',inspectionStatus:'inspected'}}));let room=await f.db.first("SELECT cleanliness_status,inspection_status FROM rooms WHERE room_number='101'");return denied(r)||(room.cleanliness_status==='clean'&&room.inspection_status==='inspected')});
+await t('Sync','Concurrent same-version operations exactly one succeeds',1,async f=>{let r=await Promise.all([f.post('hk','/api/sync',sync('s1')),f.post('hk2','/api/sync',sync('s2',{payload:{cleanlinessStatus:'in_progress'}}))]);return r.filter(ok).length});
+await t('Inventory','Maintenance HOD requires admin mode',403,async f=>(await f.post('mt-hod','/api/maintenance/inventory',{sku:'X',name:'Test',category:'Test',quantity:1})).status);
+await t('Inventory','Hotel Admin cannot modify maintenance inventory',403,async f=>(await f.post('admin','/api/maintenance/inventory',{sku:'X',name:'Test',category:'Test',quantity:1,adminMode:true})).status);
+await t('Inventory','Maintenance HOD admin mode can add',201,async f=>(await f.post('mt-hod','/api/maintenance/inventory',{sku:'X',name:'Test',category:'Test',quantity:1,adminMode:true})).status);
+await t('Inventory','Fractional count of pcs rejected',true,async f=>denied(await f.post('mt-hod','/api/maintenance/inventory',{sku:'X',name:'Test',category:'Test',quantity:1.5,adminMode:true})));
+await t('Inventory','Staff from unrelated department cannot file negative-cost purchase',true,async f=>denied(await f.post('hk','/api/maintenance/purchase-requests',{itemName:'Test',quantity:1,estimatedCost:-100})));
+await t('Linen','Unrelated FO cannot create linen vendor dispatch',403,async f=>(await f.post('fo','/api/linen/batches',{vendorName:'Test',manifestNo:'M1',sentDate:'2026-12-20',sentItems:{towel:10}})).status);
+await t('Linen','Different SKU mix not accepted as full reconciliation',true,async f=>{let a=await f.post('hk-hod','/api/linen/batches',{vendorName:'Test',manifestNo:'M1',sentDate:'2026-12-20',sentItems:{towel:10}});let r=await f.post('hk-hod','/api/linen/batches/'+a.data.batch.id+'/return',{returnedItems:{sheet:10}});return denied(r)||r.data.batch?.status!=='returned'});
+await t('Linen','Over-return of SKU must remain variance/review',true,async f=>{let a=await f.post('hk-hod','/api/linen/batches',{vendorName:'Test',manifestNo:'M1',sentDate:'2026-12-20',sentItems:{towel:10}});let r=await f.post('hk-hod','/api/linen/batches/'+a.data.batch.id+'/return',{returnedItems:{towel:15}});return denied(r)||r.data.batch?.status!=='returned'});
+await t('Linen','Negative lines rejected despite positive total',true,async f=>denied(await f.post('hk-hod','/api/linen/batches',{vendorName:'Test',manifestNo:'M1',sentDate:'2026-12-20',sentItems:{towel:-5,sheet:15}})));
+await t('Reports','Staff aggregate self-only',true,async f=>(await f.get('hk','/api/reports/operational-hours'+range)).data.rows.every(x=>x.uid==='hk'));
+await t('Reports','Admin/superuser excluded from report',true,async f=>(await f.get('admin','/api/reports/operational-hours'+range)).data.rows.every(x=>!['admin','superuser'].includes(x.role)));
+await t('Reports','Bad date input rejected',400,async f=>(await f.get('hk','/api/reports/operational-hours?from=bad&to=worse')).status);
+await t('Reports','CSV neutralizes formula-like staff name',true,async f=>{await f.db.run("UPDATE users SET name='=1+1' WHERE uid='hk'");let r=await f.get('hk','/api/reports/operational-hours'+range+'&format=csv');return !r.data.includes(',=1+1,')});
+await t('Notifications','Supervisor cannot post announcement',403,async f=>(await f.post('hk-super','/api/announcements',{text:'Test'})).status);
+await t('Notifications','HOD cannot post hotel-wide by default without authorization',403,async f=>(await f.post('hk-hod','/api/announcements',{audience:'all',text:'Test'})).status);
+await t('Settings','Invalid grace setting blocked',true,async f=>denied(await f.req('hr','PUT','/api/settings',{key:'late_grace_minutes',value:9999})));
+await t('PMS','Missing token denied',401,async f=>(await f.post(null,'/api/ezee/sync',{rooms:[{roomNo:'101',roomType:'Standard',occupancy:'vacant'}]})).status);
+await t('PMS','Valid token applies live occupancy', 'vacant',async f=>{await f.post(null,'/api/ezee/sync',{rooms:[{roomNo:'101',roomType:'Standard',occupancy:'vacant'}]},now,{'x-ezee-token':'synthetic-ezee'});return (await f.db.first("SELECT occupancy_status FROM rooms WHERE room_number='101'")).occupancy_status});
+await t('PMS','Windows script emitted contract accepted',true,async f=>ok(await f.post(null,'/api/ezee/sync',{actorId:'ezee-windows-sync',applyOccupancy:false,payload:{source:'PMS_NextGen',readOnly:true,businessDate:'2026-12-20',items:[{roomNo:'101',roomType:'Standard',reservationState:'arrival'}]}},now,{authorization:'Bearer synthetic-ezee'})));
+await t('PMS','Unknown room type queued even if occupancy same',1,async f=>{let r=await f.post(null,'/api/ezee/sync',{rooms:[{roomNo:'101',roomType:'Penthouse',occupancy:'occupied'}]},now,{'x-ezee-token':'synthetic-ezee'});return r.data.queuedDiffs});
+await t('PMS','Duplicate identical snapshot does not duplicate outstanding diff',1,async f=>{let p={rooms:[{roomNo:'999',roomType:'Standard',occupancy:'vacant'}]};for(let i=0;i<2;i++)await f.post(null,'/api/ezee/sync',p,now,{'x-ezee-token':'synthetic-ezee'});return (await f.db.first("SELECT COUNT(*) AS n FROM ezee_reconciliation_queue WHERE status='pending'")).n});
+await t('Backup','Invalid checksum rejected (400) preserving users',true,async f=>{let s=await createBackupSnapshot(f.db,now);s.checksum='broken';let r=await f.post('admin','/api/backup/restore',s);return r.status===400&&(await f.db.first('SELECT COUNT(*) AS n FROM users')).n===13});
+await t('Backup','Incomplete but self-checksummed snapshot rejected (400) without wipe',true,async f=>{let tables={};let snap={schemaVersion:'myoa-1.0',createdAt:stamp,tableCounts:{},tables,checksum:await sha256Hex(JSON.stringify(tables))};let r=await f.post('admin','/api/backup/restore',snap);return r.status===400&&(await f.db.first('SELECT COUNT(*) AS n FROM users')).n===13});
+await t('Backup','Bad row with valid checksum rejected (400) and rolled back',true,async f=>{let s=await createBackupSnapshot(f.db,now);s.tables.rooms[0].floor=99;s.checksum=await sha256Hex(JSON.stringify(s.tables));let r=await f.post('admin','/api/backup/restore',s);return r.status===400&&(await f.db.first('SELECT COUNT(*) AS n FROM users')).n===13&&(await f.db.first('SELECT COUNT(*) AS n FROM rooms')).n===1});
+await t('Audit','Sequential audit chain verifies',true,async f=>{for(let i=0;i<2;i++)await appendAuditLog(f.db,{actorId:'hk',actorRole:'staff',action:'test',entityType:'test',entityId:String(i),at:stamp});return (await verifyAuditChain(f.db)).ok});
+await t('Audit','Concurrent audit appends preserve chain',true,async f=>{await Promise.all([1,2,3].map(i=>appendAuditLog(f.db,{actorId:'hk',actorRole:'staff',action:'test',entityType:'test',entityId:String(i),at:stamp})));return (await verifyAuditChain(f.db)).ok});
+await t('Infrastructure','D1 adapter transaction rolls back SQL write on callback error',0,async f=>{
+ // Minimal D1-shaped proxy backed by the real isolated SQLite database. This tests
+ // the adapter contract, not Cloudflare's deployed D1 service.
+ const fake={prepare(sql){return {bind(...args){return {async run(){let r=f.sqlite.prepare(sql).run(...args);return {meta:{changes:Number(r.changes)}}},async first(){return f.sqlite.prepare(sql).get(...args)??null},async all(){return {results:f.sqlite.prepare(sql).all(...args)}}}}}},async exec(q){f.sqlite.exec(q)},async batch(st){f.sqlite.exec('BEGIN');try{for(const s of st)await s.run();f.sqlite.exec('COMMIT')}catch(e){f.sqlite.exec('ROLLBACK');throw e}}};
+  const d=wrapD1(fake);try{await d.batch([{sql:"UPDATE rooms SET version=99 WHERE room_number='101'"},{sql:"UPDATE no_such_table SET x=1"}])}catch{}
+ return (await f.db.first("SELECT COUNT(*) AS n FROM rooms WHERE version=99")).n;
+});
+await t('Month lock','Cron does not auto-approve a locked period OT', 'pending_hm',async f=>{let a=await f.post('hk-hod','/api/ot',{...ot,targetUid:'hk'});await lock(f);await runCronTick(f.db,new Date('2026-12-20T06:00:00Z'));return (await f.db.first("SELECT status FROM ot_requests WHERE id=?",[a.data.ot.id])).status});
+await t('OT','Emergency end-time cannot rewrite already closed or unrelated employee record',true,async f=>{let a=await f.post('hm','/api/ot',{...ot,targetUid:'fo',isEmergency:true,replacesUid:'hk'});let url='/api/ot/'+a.data.ot.id;await f.post('fo',url+'/clock',{action:'ot_in',geo},new Date('2026-12-20T11:00:00Z'));return denied(await f.post('hk-hod',url+'/emergency-end-time',{endTime:'23:00',reason:'synthetic'}))});
+await t('OT','Auto-approved OT has explicit HM acknowledgment route',200,async f=>{let a=await f.post('hk-hod','/api/ot',{...ot,targetUid:'hk',startTime:'10:00',endTime:'11:00'});return (await f.post('hm','/api/ot/'+a.data.ot.id+'/approve',{})).status});
+await t('Reports','Normal report has no date from future attendance unless actual record',0,async f=>(await f.get('hk','/api/reports/operational-hours?from=2027-01-01&to=2027-01-31')).data.rows[0].daysWorked);
+await t('Settings','Configured geofence value actually used (Q6=B)',true,async f=>{await f.req('hr','PUT','/api/settings',{key:'geofence_radius_m',value:10});let r=await f.post('hk','/api/attendance/clock',{action:'in',geo:{...geo,lat:geo.lat+0.0005}});return r.status===200&&r.data.gpsFlagged===true&&r.data.flags.includes('outside_geofence')});
+await t('Operational API coverage','Roster has a read endpoint for authenticated staff',200,async f=>(await f.get('hk','/api/rosters')).status);
+await t('Operational API coverage','Department-specific pending leave list available',200,async f=>(await f.get('hk-hod','/api/leave')).status);
+await t('Operational API coverage','Dedicated room claim endpoint exists',true,async f=>(await f.post('hk','/api/housekeeping/tasks/job/claim',{})).status!==404);
+await t('Operational API coverage','Linen batch history exists',200,async f=>(await f.get('hk-hod','/api/linen/batches')).status);
+await t('Operational API coverage','PMS reconciliation worklist available',200,async f=>(await f.get('hm','/api/ezee/reconciliation')).status);
+await t('Operational API coverage','Announcements list available',200,async f=>(await f.get('hk','/api/announcements')).status);
+await t('Operational API coverage','Lost item creation endpoint provided',true,async f=>(await f.post('hk','/api/lost-and-found',{roomNumber:'101',description:'Test'})).status!==404);
+await t('Operational API coverage','Real medical attachment upload endpoint provided',true,async f=>(await f.post('hk','/api/attachments',{kind:'MC'})).status!==404);
+const pastLeave=f=>f.db.run("INSERT INTO leave_requests (id, uid, department, leave_type, start_date, end_date, days, status, reason, created_at, updated_at) VALUES ('past','hk','Housekeeping','AL','2026-12-01','2026-12-01',1,'approved','history',?,?)",[stamp,stamp]);
+await t('Leave','Staff cannot cancel past approved leave','PAST_LEAVE_LOCKED',async f=>{await pastLeave(f);return (await f.post('hk','/api/leave/past/cancel',{})).data.error});
+await t('Leave','Admin cannot approve carry-forward',403,async f=>{const r=await f.post('hr','/api/leave-admin/carry-forward',{uid:'hk',days:2});return (await f.post('admin','/api/leave-admin/carry-forward/'+r.data.request.id+'/approve',{})).status});
+await t('Leave','HM-approved deletion refunds past leave',0,async f=>{await pastLeave(f);const r=await f.post('hr','/api/leave/past/deletion-request',{reason:'duplicate'});await f.post('hm','/api/leave-admin/deletions/'+r.data.request.id+'/approve',{});return (await f.get('hk','/api/leave/balances')).data.al.used});
+await t('Leave','Staff cannot read labor law entitlements',true,async f=>(await f.get('hk','/api/settings')).data.settings.labor_law_leave_entitlements===undefined);
+fs.writeFileSync(out,JSON.stringify(results,null,2));
+console.log('TOTAL',results.length,'PASS',results.filter(r=>r.status==='PASS').length,'FAIL',results.filter(r=>r.status==='FAIL').length);
+process.exitCode=results.some(r=>r.status==='FAIL')?1:0;

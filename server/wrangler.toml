@@ -1,0 +1,21 @@
+name = "myoa-server"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "myoa-db"
+database_id = "009d7d17-e71c-4488-a283-612d7a1a593b"
+
+# Strictly READ-ONLY binding to Revenue Forecast App OTB table (otb_versions)
+[[d1_databases]]
+binding = "REVENUE_DB"
+database_name = "myciti-revenue-apac"
+database_id = "ba240106-8745-412f-876b-755de9c760d1"
+
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
