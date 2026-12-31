@@ -127,6 +127,7 @@ import { EndShiftCheck, selfAttendant } from "./screens/FloorStores";
 import { extractAssignedRoomNumber, resolveRoomAlertRoute } from "./roomAlerts";
 import { CameraSetupBanner } from "./components/CameraSetupBanner";
 import { FloorTopUpScreen } from "./screens/FloorTopUpScreen";
+import { OnDutyScreen } from "./screens/OnDutyScreen";
 
 interface TileDef {
   id: string;
@@ -170,6 +171,7 @@ const SCREEN_META: Record<ScreenId, { title: string; sub: string }> = {
   extra_beds: { title: "Extra Beds", sub: "Post-check-in extra bed setup, inventory & retrieval" },
   floor_topup: { title: "Floor Linen Store Top-Up", sub: "Assigned linen store top-up" },
   announcements: { title: "Staff Announcement", sub: "" },
+  on_duty: { title: "On Duty", sub: "Who is working, including OT" },
   more: { title: "More & Settings", sub: "Inventory, Reports, Audit, Language & Profile" },
   hr_home: { title: "HR Workspace", sub: "Leave, Entitlements & Reports" },
   admin_hub: { title: "Admin Settings", sub: "9 Guided Setup Wizards & 10-Rule Conflict Validator" },
@@ -874,6 +876,16 @@ export function App(){
   const isEngRole = role === "engineering";
   const isHrRole = role === "hr";
   const isAdminRole = role === "admin" || role === "superuser";
+  const canSeeOnDuty = liveMode
+    ? Boolean(
+        liveUser &&
+          (liveUser.role === "hod" ||
+            liveUser.role === "hm" ||
+            liveUser.role === "admin" ||
+            liveUser.role === "superuser" ||
+            (liveUser.roles || []).some((r) => ["hk_hod", "fo_hod", "maint_hod", "accounts_hod", "hm", "admin", "superuser"].includes(r))),
+      )
+    : role === "hod" || role === "fo_hod" || role === "accounts_hod" || role === "engineering" || isHm || isAdminRole;
   const showAudit = canViewAuditLog(role, sa);
   const showAdminSettings = isHm || isAdminRole || isEngRole;
   const showViewToggle = hasManagerViewToggle(role, sa);
@@ -1291,6 +1303,18 @@ export function App(){
       icon: "calendar",
       tone: "green",
     },
+    ...(canSeeOnDuty
+      ? [
+          {
+            id: "on_duty",
+            screen: "on_duty" as ScreenId,
+            title: "On Duty",
+            desc: "Who is working, including OT",
+            icon: "users" as const,
+            tone: "green" as const,
+          },
+        ]
+      : []),
   ];
 
   const liveBoardTiles: TileDef[] = [
@@ -2447,6 +2471,10 @@ export function App(){
             <ReportsHubScreen sa={sa} setSa={setSa} state={state} staff={staff} onToast={pushToast} />
 )}
 
+          {screen === "on_duty" && canSeeOnDuty && (
+            <OnDutyScreen />
+          )}
+
           {screen === "audit_log" && (
             <AuditLogScreen sa={sa} staff={staff} />
 )}
@@ -2526,6 +2554,9 @@ export function App(){
                       ]
                     : []),
                   ...liveBoardTiles.map((t) => ({ ...t, id: "m-live" })),
+                  ...(canSeeOnDuty
+                    ? [{ id: "m-onduty", screen: "on_duty" as ScreenId, title: tx("On Duty"), desc: tx("Who is working, including OT"), icon: "users" as const, tone: "green" as const }]
+                    : []),
                   ...(isHod || isHrRole || isHm || isAdminRole
                     ? [{ id: "m-rep", screen: "reports" as ScreenId, title: tx("Reports Hub"), desc: tx("CSV/PDF & Excel Export/Import"), icon: "clipboard" as const, tone: "green" as const }]
                     : []),

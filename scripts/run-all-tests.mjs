@@ -47,6 +47,7 @@ const serverDir = path.join(root, "server");
 runSuite("framework-contract", "node", ["--experimental-strip-types", "tests/framework-contract.test.mjs"], serverDir);
 runSuite("skyshot-integration", "node", ["--experimental-strip-types", "tests/skyshot-integration.test.mjs"], serverDir);
 runSuite("staff-requests", "node", ["--experimental-strip-types", "tests/staff-requests.test.mjs"], serverDir);
+runSuite("on-duty", "node", ["--experimental-strip-types", "tests/on-duty.test.mjs"], serverDir);
 runSuite("backend", "node", ["--experimental-strip-types", "tests/myoa-backend.test.mjs"], serverDir);
 runSuite("comments", "node", ["--experimental-strip-types", "tests/comments-1-6.test.mjs"], serverDir);
 runSuite("top-up duty", "node", ["--experimental-strip-types", "tests/topup-duty.test.mjs"], serverDir);
