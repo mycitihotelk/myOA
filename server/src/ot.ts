@@ -1,8 +1,9 @@
 import { appendAuditLog } from "./audit-log.ts";
 import { addDays, ApiError, isValidHhMm, isValidIsoDate, klDateTimeToUtc, klParts, type SqlDatabase } from "./db.ts";
 import { getMaxDailyHours, otMultiplierForDayType, parseHhmmToMinutes, verifyLocationForPunch, type GeoPayload } from "./attendance-clock.ts";
-import { canAccessDepartment, canClaimOwnOt, canCreateTeamOt, canGiveHmFinalApproval, hasRole, isNonStaff } from "./rbac.ts";
+import { canAccessDepartment, canClaimOwnOt, canCreateTeamOt, canGiveHmFinalApproval, hasRole, isManagerLike, isNonStaff } from "./rbac.ts";
 import { assertDateNotLocked, isDateLocked, resolveEffectiveDay, type ShiftRow } from "./rosters.ts";
+import { defaultOpsScope, omitTenantId, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
 import type { SessionUser, UserRecord } from "./types.ts";
 
 export interface OtRequestRow {
@@ -49,6 +50,33 @@ export interface OtRequestRow {
 
 export const OT_CLOCK_OPEN_MINUTES = 15;
 
+export async function listOtRequests(
+  db: SqlDatabase,
+  actor: SessionUser,
+  options: { status?: string; department?: string } = {},
+  scope: OpsTenantScope = defaultOpsScope(),
+) {
+  const sql = sqlFromScope(db, scope);
+  const where: string[] = ["o.tenant_id = ?"];
+  const params: unknown[] = [scope.tenantId];
+  if (options.status) { where.push("o.status = ?"); params.push(options.status); }
+  if (options.department) { where.push("o.department = ?"); params.push(options.department); }
+  if (!isManagerLike(actor) && actor.role === "staff") { where.push("o.uid = ?"); params.push(actor.uid); }
+  const rows = await sql.query<Record<string, unknown>>(
+    `SELECT o.*, u.name AS staff_name, u.nickname AS staff_nickname, u.staff_code
+     FROM ot_requests o
+     LEFT JOIN users u ON u.uid = o.uid
+     WHERE ${where.join(" AND ")}
+     ORDER BY o.created_at DESC LIMIT 200`,
+    params,
+  );
+  return rows.filter((r) => {
+    const dept = String(r.department || "");
+    if (isManagerLike(actor)) return true;
+    return r.uid === actor.uid || canAccessDepartment(actor, dept);
+  }).map((r) => omitTenantId(r));
+}
+
 function durationMinutes(startTime: string, endTime: string): number {
   const s = parseHhmmToMinutes(startTime);
   const e = parseHhmmToMinutes(endTime);
@@ -65,29 +93,29 @@ export function windowBoundsUtc(workDate: string, startTime: string, endTime: st
 
 interface ShiftWindow { date: string; start: string; end: string; startMs: number; endMs: number }
 
-async function regularShiftOn(db: SqlDatabase, user: UserRecord, date: string): Promise<ShiftWindow | null> {
-  const eff = await resolveEffectiveDay(db, user, date, false);
+async function regularShiftOn(db: SqlDatabase, user: UserRecord, date: string, scope: OpsTenantScope = defaultOpsScope()): Promise<ShiftWindow | null> {
+  const eff = await resolveEffectiveDay(db, user, date, false, undefined, scope);
   if (eff.dayType !== "W" || !eff.shiftCode) return null;
-  const shift = await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [eff.shiftCode]);
+  const shift = await sqlFromScope(db, scope).queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, eff.shiftCode]);
   if (!shift || !isValidHhMm(shift.start_time) || !isValidHhMm(shift.end_time) || shift.start_time === shift.end_time) return null;
   return { date, start: shift.start_time, end: shift.end_time, ...windowBoundsUtc(date, shift.start_time, shift.end_time) };
 }
 
 /** Regular shift windows around a KL date, used by the unified Clock card. */
-export async function nearbyRegularShifts(db: SqlDatabase, uid: string, date: string): Promise<{ date: string; start: string; end: string }[]> {
+export async function nearbyRegularShifts(db: SqlDatabase, uid: string, date: string, scope: OpsTenantScope = defaultOpsScope()): Promise<{ date: string; start: string; end: string }[]> {
   const user = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [uid]);
   if (!user) return [];
-  const shifts = await Promise.all([-1, 0, 1].map((d) => regularShiftOn(db, user, addDays(date, d))));
+  const shifts = await Promise.all([-1, 0, 1].map((d) => regularShiftOn(db, user, addDays(date, d), scope)));
   return shifts.flatMap((s) => (s ? [{ date: s.date, start: s.start, end: s.end }] : []));
 }
 
 /** Returns why an OT/EOT window conflicts with the staff member's regular shifts, or null when it is clear. */
-export async function findOtShiftConflict(db: SqlDatabase, user: UserRecord, workDate: string, startTime: string, endTime: string): Promise<string | null> {
+export async function findOtShiftConflict(db: SqlDatabase, user: UserRecord, workDate: string, startTime: string, endTime: string, scope: OpsTenantScope = defaultOpsScope()): Promise<string | null> {
   const ot = windowBoundsUtc(workDate, startTime, endTime);
   const [prev, same, next] = await Promise.all([
-    regularShiftOn(db, user, addDays(workDate, -1)),
-    regularShiftOn(db, user, workDate),
-    regularShiftOn(db, user, addDays(workDate, 1)),
+    regularShiftOn(db, user, addDays(workDate, -1), scope),
+    regularShiftOn(db, user, workDate, scope),
+    regularShiftOn(db, user, addDays(workDate, 1), scope),
   ]);
   for (const s of [prev, same, next]) {
     if (s && ot.startMs < s.endMs && s.startMs < ot.endMs) {
@@ -101,8 +129,8 @@ export async function findOtShiftConflict(db: SqlDatabase, user: UserRecord, wor
   return null;
 }
 
-async function assertNoShiftConflict(db: SqlDatabase, user: UserRecord, workDate: string, startTime: string, endTime: string) {
-  const conflict = await findOtShiftConflict(db, user, workDate, startTime, endTime);
+async function assertNoShiftConflict(db: SqlDatabase, user: UserRecord, workDate: string, startTime: string, endTime: string, scope: OpsTenantScope = defaultOpsScope()) {
+  const conflict = await findOtShiftConflict(db, user, workDate, startTime, endTime, scope);
   if (conflict) throw new ApiError(409, "OT_SHIFT_OVERLAP", conflict);
 }
 
@@ -135,33 +163,35 @@ async function syncLedgerOtHours(
   dayType: "W" | "R" | "PH",
   multiplier: number,
   nowIso: string,
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<void> {
-  const sumRow = await db.first<{ total_min: number | null }>(
+  const sql = sqlFromScope(db, scope);
+  const sumRow = await sql.queryOne<{ total_min: number | null }>(
     `SELECT COALESCE(SUM(verified_minutes), 0) AS total_min
      FROM ot_requests
-     WHERE uid = ? AND work_date = ? AND status IN ('approved', 'auto_approved')`,
-    [uid, workDate],
+     WHERE tenant_id = ? AND uid = ? AND work_date = ? AND status IN ('approved', 'auto_approved')`,
+    [scope.tenantId, uid, workDate],
   );
   const recomputedHours = Math.max(0, Math.round(((sumRow?.total_min ?? 0) / 60) * 100) / 100);
   const maxDailyHours = await getMaxDailyHours(db);
-  const existing = await db.first<{ id: string; normal_shift_hours: number; review_required: number }>(
-    "SELECT id, normal_shift_hours, review_required FROM attendance_daily_ledger WHERE uid = ? AND work_date = ?",
-    [uid, workDate],
+  const existing = await sql.queryOne<{ id: string; normal_shift_hours: number; review_required: number }>(
+    "SELECT id, normal_shift_hours, review_required FROM attendance_daily_ledger WHERE tenant_id = ? AND uid = ? AND work_date = ?",
+    [scope.tenantId, uid, workDate],
   );
   if (existing) {
     const exceedsMax = (existing.normal_shift_hours + recomputedHours) > maxDailyHours;
     const nextReview = exceedsMax ? 1 : existing.review_required;
-    await db.run(
-      "UPDATE attendance_daily_ledger SET verified_ot_hours = ?, review_required = ?, version = version + 1, updated_at = ? WHERE id = ?",
-      [recomputedHours, nextReview, nowIso, existing.id],
+    await sql.execute(
+      "UPDATE attendance_daily_ledger SET verified_ot_hours = ?, review_required = ?, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ?",
+      [recomputedHours, nextReview, nowIso, existing.id, scope.tenantId],
     );
   } else if (recomputedHours > 0) {
     const reviewFlag = recomputedHours > maxDailyHours ? 1 : 0;
-    await db.run(
+    await sql.execute(
       `INSERT INTO attendance_daily_ledger
-        (id, uid, work_date, day_type, normal_shift_hours, verified_ot_hours, ot_multiplier, review_required, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-      [crypto.randomUUID(), uid, workDate, dayType, recomputedHours, multiplier, reviewFlag, nowIso, nowIso],
+        (id, tenant_id, uid, work_date, day_type, normal_shift_hours, verified_ot_hours, ot_multiplier, review_required, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+      [crypto.randomUUID(), scope.tenantId, uid, workDate, dayType, recomputedHours, multiplier, reviewFlag, nowIso, nowIso],
     );
   }
 }
@@ -187,7 +217,9 @@ export async function createOtRequest(
     overnight?: boolean;
   },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<OtRequestRow> {
+  const sql = sqlFromScope(db, scope);
   if (!isValidIsoDate(input.workDate)) {
     throw new ApiError(400, "INVALID_DATE", "workDate must be a valid YYYY-MM-DD.");
   }
@@ -228,7 +260,7 @@ export async function createOtRequest(
     throw new ApiError(403, "FORBIDDEN_DEPT", "Cannot create OT for another department.");
   }
 
-  await assertDateNotLocked(db, input.workDate);
+  await assertDateNotLocked(db, input.workDate, scope);
 
   const isEmergency = input.isEmergency === true;
   if (isEmergency && !input.replacesUid) {
@@ -237,10 +269,10 @@ export async function createOtRequest(
 
   // Reject overlapping/duplicate active OT requests for the same staff on the same date
   const candidateBounds = windowBoundsUtc(input.workDate, input.startTime, input.endTime);
-  const existingRows = await db.all<OtRequestRow>(
+  const existingRows = await sql.query<OtRequestRow>(
     `SELECT * FROM ot_requests
-     WHERE uid = ? AND work_date BETWEEN ? AND ? AND status NOT IN ('rejected', 'cancelled')`,
-    [targetUid, addDays(input.workDate, -1), addDays(input.workDate, 1)],
+     WHERE tenant_id = ? AND uid = ? AND work_date BETWEEN ? AND ? AND status NOT IN ('rejected', 'cancelled')`,
+    [scope.tenantId, targetUid, addDays(input.workDate, -1), addDays(input.workDate, 1)],
   );
   for (const ex of existingRows) {
     const exBounds = windowBoundsUtc(ex.work_date, ex.start_time, ex.end_time);
@@ -249,9 +281,9 @@ export async function createOtRequest(
     }
   }
 
-  await assertNoShiftConflict(db, target, input.workDate, input.startTime, input.endTime);
+  await assertNoShiftConflict(db, target, input.workDate, input.startTime, input.endTime, scope);
 
-  const resolved = await resolveEffectiveDay(db, target, input.workDate, false);
+  const resolved = await resolveEffectiveDay(db, target, input.workDate, false, undefined, scope);
   // Q10=A: Off day treated as Rest day (code R)
   const dayType: "W" | "R" | "PH" = resolved.dayType === "NS" ? "W" : resolved.dayType;
   const multiplier = otMultiplierForDayType(dayType);
@@ -298,14 +330,15 @@ export async function createOtRequest(
   }
 
   const id = crypto.randomUUID();
-  await db.run(
+  const inserted = await sql.execute(
     `INSERT INTO ot_requests
-      (id, uid, department, work_date, day_type, start_time, end_time, requested_minutes, approved_minutes,
+      (id, tenant_id, uid, department, work_date, day_type, start_time, end_time, requested_minutes, approved_minutes,
        multiplier, source, is_emergency, replaces_uid, status, created_by, hod_by, hod_at, hm_by, hm_at,
        auto_approve_due_at, auto_approved_at, reason, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
+      scope.tenantId,
       targetUid,
       target.department,
       input.workDate,
@@ -342,9 +375,10 @@ export async function createOtRequest(
     at: nowIso,
   });
 
-  const saved = await db.first<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ?", [id]);
+  if (inserted.changes !== 1) throw new Error("Failed to insert OT request");
+  const saved = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [id, scope.tenantId]);
   if (!saved) throw new Error("Failed to read OT request");
-  return saved;
+  return omitTenantId(saved as unknown as Record<string, unknown>) as unknown as OtRequestRow;
 }
 
 export async function decideOtRequest(
@@ -354,10 +388,12 @@ export async function decideOtRequest(
   decision: "approve" | "reject",
   reason = "",
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<OtRequestRow> {
-  const row = await db.first<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ?", [otId]);
+  const sql = sqlFromScope(db, scope);
+  const row = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
   if (!row) throw new ApiError(404, "OT_NOT_FOUND", "OT request not found.");
-  await assertDateNotLocked(db, row.work_date);
+  await assertDateNotLocked(db, row.work_date, scope);
 
   // Block self-approval
   if (row.uid === actor.uid && decision === "approve") {
@@ -366,7 +402,7 @@ export async function decideOtRequest(
 
   if (decision === "approve" && ["pending_hod", "pending_hm", "auto_approved"].includes(row.status) && ((row.status === "pending_hod" && hasRole(actor, "hod") && canAccessDepartment(actor, row.department)) || canGiveHmFinalApproval(actor))) {
     const staffUser = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [row.uid]);
-    if (staffUser) await assertNoShiftConflict(db, staffUser, row.work_date, row.start_time, row.end_time);
+    if (staffUser) await assertNoShiftConflict(db, staffUser, row.work_date, row.start_time, row.end_time, scope);
   }
 
   const nowIso = now.toISOString();
@@ -381,14 +417,14 @@ export async function decideOtRequest(
       throw new ApiError(403, "FORBIDDEN_DEPT", "Cannot decide OT for another department.");
     }
     if (decision === "reject") {
-      await db.run(
-        "UPDATE ot_requests SET status = 'rejected', hod_by = ?, hod_at = ?, reason = ?, version = version + 1, updated_at = ? WHERE id = ?",
-        [actor.uid, nowIso, reason || row.reason, nowIso, otId],
+      await sql.execute(
+        "UPDATE ot_requests SET status = 'rejected', hod_by = ?, hod_at = ?, reason = ?, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ?",
+        [actor.uid, nowIso, reason || row.reason, nowIso, otId, scope.tenantId],
       );
     } else if (canGiveHmFinalApproval(actor)) {
-      await db.run(
-        "UPDATE ot_requests SET status = 'approved', hm_by = ?, hm_at = ?, approved_minutes = requested_minutes, version = version + 1, updated_at = ? WHERE id = ?",
-        [actor.uid, nowIso, nowIso, otId],
+      await sql.execute(
+        "UPDATE ot_requests SET status = 'approved', hm_by = ?, hm_at = ?, approved_minutes = requested_minutes, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ?",
+        [actor.uid, nowIso, nowIso, otId, scope.tenantId],
       );
       newlyApproved = true;
     } else {
@@ -397,14 +433,14 @@ export async function decideOtRequest(
       const hoursUntilStart = (otStartUtc.getTime() - now.getTime()) / 3600_000;
       if (hoursUntilStart > 4) {
         const due = new Date(now.getTime() + 4 * 3600_000).toISOString();
-        await db.run(
-          "UPDATE ot_requests SET status = 'pending_hm', hod_by = ?, hod_at = ?, auto_approve_due_at = ?, version = version + 1, updated_at = ? WHERE id = ?",
-          [actor.uid, nowIso, due, nowIso, otId],
+        await sql.execute(
+          "UPDATE ot_requests SET status = 'pending_hm', hod_by = ?, hod_at = ?, auto_approve_due_at = ?, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ?",
+          [actor.uid, nowIso, due, nowIso, otId, scope.tenantId],
         );
       } else {
-        await db.run(
-          "UPDATE ot_requests SET status = 'auto_approved', hod_by = ?, hod_at = ?, auto_approved_at = ?, approved_minutes = requested_minutes, version = version + 1, updated_at = ? WHERE id = ?",
-          [actor.uid, nowIso, nowIso, nowIso, otId],
+        await sql.execute(
+          "UPDATE ot_requests SET status = 'auto_approved', hod_by = ?, hod_at = ?, auto_approved_at = ?, approved_minutes = requested_minutes, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ?",
+          [actor.uid, nowIso, nowIso, nowIso, otId, scope.tenantId],
         );
         newlyApproved = true;
       }
@@ -415,14 +451,14 @@ export async function decideOtRequest(
       throw new ApiError(403, "HM_APPROVAL_REQUIRED", "Only Hotel Manager, Superuser, or Admin + HM can give final OT approval.");
     }
     if (decision === "reject") {
-      await db.run(
-        "UPDATE ot_requests SET status = 'rejected', hm_by = ?, hm_at = ?, reason = ?, version = version + 1, updated_at = ? WHERE id = ?",
-        [actor.uid, nowIso, reason || row.reason, nowIso, otId],
+      await sql.execute(
+        "UPDATE ot_requests SET status = 'rejected', hm_by = ?, hm_at = ?, reason = ?, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ?",
+        [actor.uid, nowIso, reason || row.reason, nowIso, otId, scope.tenantId],
       );
     } else {
-      await db.run(
-        "UPDATE ot_requests SET status = 'approved', hm_by = ?, hm_at = ?, approved_minutes = requested_minutes, version = version + 1, updated_at = ? WHERE id = ?",
-        [actor.uid, nowIso, nowIso, otId],
+      await sql.execute(
+        "UPDATE ot_requests SET status = 'approved', hm_by = ?, hm_at = ?, approved_minutes = requested_minutes, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ?",
+        [actor.uid, nowIso, nowIso, otId, scope.tenantId],
       );
       newlyApproved = true;
     }
@@ -433,21 +469,21 @@ export async function decideOtRequest(
     }
     if (decision === "reject") {
       revokedVerifiedMinutes = row.verified_minutes || 0;
-      await db.run(
+      await sql.execute(
         `UPDATE ot_requests
          SET status = 'rejected', hm_by = ?, hm_at = ?, hm_reviewed_at = ?, hm_review_decision = 'rejected',
              hm_review_reason = ?, approved_minutes = 0, verified_minutes = 0,
              reason = ?, version = version + 1, updated_at = ?
-         WHERE id = ?`,
-        [actor.uid, nowIso, nowIso, reason, reason || row.reason, nowIso, otId],
+         WHERE id = ? AND tenant_id = ?`,
+        [actor.uid, nowIso, nowIso, reason, reason || row.reason, nowIso, otId, scope.tenantId],
       );
     } else {
-      await db.run(
+      await sql.execute(
         `UPDATE ot_requests
          SET status = 'approved', hm_by = ?, hm_at = ?, hm_reviewed_at = ?, hm_review_decision = 'confirmed',
              hm_review_reason = ?, version = version + 1, updated_at = ?
-         WHERE id = ?`,
-        [actor.uid, nowIso, nowIso, reason, nowIso, otId],
+         WHERE id = ? AND tenant_id = ?`,
+        [actor.uid, nowIso, nowIso, reason, nowIso, otId, scope.tenantId],
       );
     }
   } else {
@@ -466,20 +502,20 @@ export async function decideOtRequest(
     const verifiedMinutes = row.is_emergency === 1
       ? emergencyWorkedMinutes(row, new Date(row.ot_clock_out_at))
       : Math.min(overlapMin, row.requested_minutes);
-    await db.run(
-      "UPDATE ot_requests SET verified_minutes = ?, updated_at = ? WHERE id = ?",
-      [verifiedMinutes, nowIso, otId],
+    await sql.execute(
+      "UPDATE ot_requests SET verified_minutes = ?, updated_at = ? WHERE id = ? AND tenant_id = ?",
+      [verifiedMinutes, nowIso, otId, scope.tenantId],
     );
     if (verifiedMinutes > 0) {
       const verifiedHours = Math.round((verifiedMinutes / 60) * 100) / 100;
-      await syncLedgerOtHours(db, row.uid, row.work_date, verifiedHours, row.day_type, row.multiplier, nowIso);
+      await syncLedgerOtHours(db, row.uid, row.work_date, verifiedHours, row.day_type, row.multiplier, nowIso, scope);
     }
   }
 
   // If auto-approved OT was rejected by HM afterwards, reverse any verified hours already credited to ledger
   if (revokedVerifiedMinutes > 0) {
     const deltaHours = -Math.round((revokedVerifiedMinutes / 60) * 100) / 100;
-    await syncLedgerOtHours(db, row.uid, row.work_date, deltaHours, row.day_type, row.multiplier, nowIso);
+    await syncLedgerOtHours(db, row.uid, row.work_date, deltaHours, row.day_type, row.multiplier, nowIso, scope);
   }
 
   await appendAuditLog(db, {
@@ -492,9 +528,9 @@ export async function decideOtRequest(
     at: nowIso,
   });
 
-  const updated = await db.first<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ?", [otId]);
+  const updated = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
   if (!updated) throw new Error("Failed to read updated OT");
-  return updated;
+  return omitTenantId(updated as unknown as Record<string, unknown>) as unknown as OtRequestRow;
 }
 
 function verifiedOtMinutes(row: OtRequestRow, outUtc: Date): number {
@@ -505,21 +541,22 @@ function verifiedOtMinutes(row: OtRequestRow, outUtc: Date): number {
   return Math.min(overlap, row.approved_minutes);
 }
 
-async function assertOtClockInAllowed(db: SqlDatabase, user: UserRecord, row: OtRequestRow, bounds: { startMs: number; endMs: number }, now: Date) {
-  const openShift = await db.first<{ work_date: string }>(
-    "SELECT work_date FROM attendance_daily_ledger WHERE uid = ? AND clock_in_at IS NOT NULL AND clock_out_at IS NULL LIMIT 1",
-    [user.uid],
+async function assertOtClockInAllowed(db: SqlDatabase, user: UserRecord, row: OtRequestRow, bounds: { startMs: number; endMs: number }, now: Date, scope: OpsTenantScope = defaultOpsScope()) {
+  const sql = sqlFromScope(db, scope);
+  const openShift = await sql.queryOne<{ work_date: string }>(
+    "SELECT work_date FROM attendance_daily_ledger WHERE tenant_id = ? AND uid = ? AND clock_in_at IS NOT NULL AND clock_out_at IS NULL LIMIT 1",
+    [scope.tenantId, user.uid],
   );
   if (openShift) throw new ApiError(409, "SHIFT_STILL_OPEN", "Clock out of your regular shift before clocking in for OT/EOT.");
-  const openOt = await db.first<{ id: string }>(
-    "SELECT id FROM ot_requests WHERE uid = ? AND id <> ? AND ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL AND status NOT IN ('rejected','cancelled') LIMIT 1",
-    [user.uid, row.id],
+  const openOt = await sql.queryOne<{ id: string }>(
+    "SELECT id FROM ot_requests WHERE tenant_id = ? AND uid = ? AND id <> ? AND ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL AND status NOT IN ('rejected','cancelled') LIMIT 1",
+    [scope.tenantId, user.uid, row.id],
   );
   if (openOt) throw new ApiError(409, "OT_ALREADY_OPEN", "Clock out of your open OT/EOT before starting another.");
 
-  await assertNoShiftConflict(db, user, row.work_date, row.start_time, row.end_time);
+  await assertNoShiftConflict(db, user, row.work_date, row.start_time, row.end_time, scope);
   for (const date of [addDays(row.work_date, -1), row.work_date]) {
-    const shift = await regularShiftOn(db, user, date);
+    const shift = await regularShiftOn(db, user, date, scope);
     if (shift && shift.startMs < bounds.startMs && now.getTime() < shift.endMs) {
       throw new ApiError(409, "SHIFT_NOT_FINISHED", `OT/EOT can only start after your regular shift ends at ${shift.end}.`);
     }
@@ -547,14 +584,16 @@ export async function clockOtPunch(
   geo: GeoPayload,
   now = new Date(),
   requestIp: string | null = null,
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<OtRequestRow> {
+  const sql = sqlFromScope(db, scope);
   if (action !== "ot_in" && action !== "ot_out") {
     throw new ApiError(400, "INVALID_ACTION", "OT clock action must be 'ot_in' or 'ot_out'.");
   }
   if (isNonStaff(actor.role)) {
     throw new ApiError(403, "NON_STAFF_CANNOT_CLOCK", "Non-staff cannot clock OT.");
   }
-  const row = await db.first<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ?", [otId]);
+  const row = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
   if (!row) throw new ApiError(404, "OT_NOT_FOUND", "OT request not found.");
   if (row.uid !== actor.uid) throw new ApiError(403, "FORBIDDEN", "You can only clock your own OT.");
   if (row.status === "rejected" || row.status === "cancelled") {
@@ -562,7 +601,7 @@ export async function clockOtPunch(
   }
 
   // Month lock check (Q7)
-  await assertDateNotLocked(db, row.work_date);
+  await assertDateNotLocked(db, row.work_date, scope);
 
   const kl = klParts(now);
   const bounds = windowBoundsUtc(row.work_date, row.start_time, row.end_time);
@@ -591,9 +630,9 @@ export async function clockOtPunch(
   const user = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [actor.uid]);
   if (!user) throw new ApiError(404, "USER_NOT_FOUND", "User not found.");
 
-  if (action === "ot_in") await assertOtClockInAllowed(db, user, row, bounds, now);
+  if (action === "ot_in") await assertOtClockInAllowed(db, user, row, bounds, now, scope);
 
-  const geoCheck = await verifyLocationForPunch(db, user, action, geo, now, requestIp);
+  const geoCheck = await verifyLocationForPunch(db, user, action, geo, now, requestIp, scope);
   const flags: string[] = JSON.parse(row.ot_flags_json || "[]");
   for (const f of geoCheck.flags) {
     if (!flags.includes(f)) flags.push(f);
@@ -603,11 +642,11 @@ export async function clockOtPunch(
     if ((row.status === "pending_hod" || row.status === "pending_hm") && !flags.includes("unapproved_ot")) {
       flags.push("unapproved_ot");
     }
-    await db.run(
+    await sql.execute(
       `UPDATE ot_requests
        SET ot_clock_in_at = ?, ot_clock_in_time = ?, ot_flags_json = ?, version = version + 1, updated_at = ?
-       WHERE id = ?`,
-      [kl.iso, kl.time, JSON.stringify(flags), kl.iso, otId],
+       WHERE id = ? AND tenant_id = ?`,
+      [kl.iso, kl.time, JSON.stringify(flags), kl.iso, otId, scope.tenantId],
     );
   } else {
     if (!row.ot_clock_in_at) throw new ApiError(409, "OT_NOT_CLOCKED_IN", "OT has not been clocked in.");
@@ -618,12 +657,12 @@ export async function clockOtPunch(
     const out = klParts(outUtc);
     const verifiedMinutes = verifiedOtMinutes(row, outUtc);
 
-    const outRes = await db.run(
+    const outRes = await sql.execute(
       `UPDATE ot_requests
        SET ot_clock_out_at = ?, ot_clock_out_time = ?, verified_minutes = ?, ot_flags_json = ?,
            needs_post_midnight_end_time = 0, version = version + 1, updated_at = ?
-       WHERE id = ? AND ot_clock_out_at IS NULL AND version = ?`,
-      [out.iso, out.time, verifiedMinutes, JSON.stringify(flags), kl.iso, otId, row.version],
+       WHERE id = ? AND tenant_id = ? AND ot_clock_out_at IS NULL AND version = ?`,
+      [out.iso, out.time, verifiedMinutes, JSON.stringify(flags), kl.iso, otId, scope.tenantId, row.version],
     );
     if (outRes.changes !== 1) {
       throw new ApiError(409, "OT_ALREADY_CLOCKED_OUT", "OT already clocked out concurrently.");
@@ -631,23 +670,23 @@ export async function clockOtPunch(
 
     if (verifiedMinutes > 0) {
       const verifiedHours = Math.round((verifiedMinutes / 60) * 100) / 100;
-      await syncLedgerOtHours(db, row.uid, row.work_date, verifiedHours, row.day_type, row.multiplier, kl.iso);
+      await syncLedgerOtHours(db, row.uid, row.work_date, verifiedHours, row.day_type, row.multiplier, kl.iso, scope);
     }
   }
 
   if (geoCheck.flags.includes("not_on_hotel_wifi") && geoCheck.flagged) {
-    await db.run(
+    await sql.execute(
       `INSERT INTO attendance_daily_ledger
-        (id, uid, work_date, day_type, normal_shift_hours, verified_ot_hours, ot_multiplier, gps_flagged, review_required, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 0, 0, ?, 1, 1, ?, ?)
-       ON CONFLICT(uid, work_date) DO UPDATE SET gps_flagged = 1, review_required = 1, version = version + 1, updated_at = excluded.updated_at`,
-      [crypto.randomUUID(), row.uid, row.work_date, row.day_type, row.multiplier, kl.iso, kl.iso],
+        (id, tenant_id, uid, work_date, day_type, normal_shift_hours, verified_ot_hours, ot_multiplier, gps_flagged, review_required, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 0, 0, ?, 1, 1, ?, ?)
+       ON CONFLICT(tenant_id, uid, work_date) DO UPDATE SET gps_flagged = 1, review_required = 1, version = version + 1, updated_at = excluded.updated_at`,
+      [crypto.randomUUID(), scope.tenantId, row.uid, row.work_date, row.day_type, row.multiplier, kl.iso, kl.iso],
     );
   }
 
-  const updated = await db.first<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ?", [otId]);
+  const updated = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
   if (!updated) throw new Error("Failed to read updated OT");
-  return updated;
+  return omitTenantId(updated as unknown as Record<string, unknown>) as unknown as OtRequestRow;
 }
 
 /**
@@ -662,11 +701,13 @@ export async function submitEmergencyOtPostMidnightEndTime(
   otId: string,
   input: { endTime: string; reason: string },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<OtRequestRow> {
+  const sql = sqlFromScope(db, scope);
   if (!isValidHhMm(input.endTime)) {
     throw new ApiError(400, "INVALID_TIME", "endTime must be valid HH:MM.");
   }
-  const row = await db.first<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ?", [otId]);
+  const row = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
   if (!row) throw new ApiError(404, "OT_NOT_FOUND", "OT request not found.");
   if (row.uid !== actor.uid) {
     if (!canCreateTeamOt(actor)) {
@@ -679,7 +720,7 @@ export async function submitEmergencyOtPostMidnightEndTime(
   if (row.is_emergency !== 1) {
     throw new ApiError(400, "NOT_EMERGENCY_OT", "Post-midnight end-time entry is only for Emergency OT.");
   }
-  await assertDateNotLocked(db, row.work_date);
+  await assertDateNotLocked(db, row.work_date, scope);
 
   const reason = input.reason?.trim() ?? "";
   if (!reason) {
@@ -699,17 +740,17 @@ export async function submitEmergencyOtPostMidnightEndTime(
   const verifiedMinutes = isApproved ? workedMin : 0;
   const nowIso = now.toISOString();
 
-  await db.run(
+  await sql.execute(
     `UPDATE ot_requests
      SET ot_clock_out_at = ?, ot_clock_out_time = ?, end_time = ?, verified_minutes = ?,
          needs_post_midnight_end_time = 0, emergency_end_time_reason = ?, version = version + 1, updated_at = ?
-     WHERE id = ?`,
-    [endUtc.toISOString(), input.endTime, input.endTime, verifiedMinutes, reason, nowIso, otId],
+     WHERE id = ? AND tenant_id = ?`,
+    [endUtc.toISOString(), input.endTime, input.endTime, verifiedMinutes, reason, nowIso, otId, scope.tenantId],
   );
 
   if (verifiedMinutes > 0) {
     const verifiedHours = Math.round((verifiedMinutes / 60) * 100) / 100;
-    await syncLedgerOtHours(db, row.uid, row.work_date, verifiedHours, row.day_type, row.multiplier, nowIso);
+    await syncLedgerOtHours(db, row.uid, row.work_date, verifiedHours, row.day_type, row.multiplier, nowIso, scope);
   }
 
   await appendAuditLog(db, {
@@ -722,9 +763,9 @@ export async function submitEmergencyOtPostMidnightEndTime(
     at: nowIso,
   });
 
-  const updated = await db.first<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ?", [otId]);
+  const updated = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
   if (!updated) throw new Error("Failed to read updated OT");
-  return updated;
+  return omitTenantId(updated as unknown as Record<string, unknown>) as unknown as OtRequestRow;
 }
 
 /**
@@ -739,24 +780,26 @@ export async function cancelUnstartedOtForLeave(
   leaveId: string,
   leaveType: string,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ cancelledCount: number; cancelledIds: string[] }> {
-  const candidates = await db.all<OtRequestRow>(
+  const sql = sqlFromScope(db, scope);
+  const candidates = await sql.query<OtRequestRow>(
     `SELECT * FROM ot_requests
-     WHERE uid = ?
+     WHERE tenant_id = ? AND uid = ?
        AND work_date >= ? AND work_date <= ?
        AND ot_clock_in_at IS NULL
        AND status IN ('pending_hod', 'pending_hm', 'approved', 'auto_approved')`,
-    [uid, startDate, endDate],
+    [scope.tenantId, uid, startDate, endDate],
   );
   const nowIso = now.toISOString();
   const cancelledIds: string[] = [];
 
   for (const ot of candidates) {
-    await db.run(
+    await sql.execute(
       `UPDATE ot_requests
        SET status = 'cancelled', cancel_reason = ?, version = version + 1, updated_at = ?
-       WHERE id = ?`,
-      [`Auto-cancelled due to approved ${leaveType} leave (${leaveId})`, nowIso, ot.id],
+       WHERE id = ? AND tenant_id = ?`,
+      [`Auto-cancelled due to approved ${leaveType} leave (${leaveId})`, nowIso, ot.id, scope.tenantId],
     );
     await appendAuditLog(db, {
       actorId: "system",
@@ -776,24 +819,25 @@ export async function cancelUnstartedOtForLeave(
  * Cron helper: auto-approve pending_hm OT whose 4-hour HM window has expired.
  * Respects month lock (never auto-approves OT in a locked period).
  */
-export async function processExpiredHmOtWindows(db: SqlDatabase, now = new Date()): Promise<{ approved: number }> {
+export async function processExpiredHmOtWindows(db: SqlDatabase, now = new Date(), scope: OpsTenantScope = defaultOpsScope()): Promise<{ approved: number }> {
+  const sql = sqlFromScope(db, scope);
   const nowIso = now.toISOString();
-  const dueRows = await db.all<OtRequestRow>(
+  const dueRows = await sql.query<OtRequestRow>(
     `SELECT * FROM ot_requests
-     WHERE status = 'pending_hm' AND auto_approve_due_at IS NOT NULL AND auto_approve_due_at <= ?`,
-    [nowIso],
+     WHERE tenant_id = ? AND status = 'pending_hm' AND auto_approve_due_at IS NOT NULL AND auto_approve_due_at <= ?`,
+    [scope.tenantId, nowIso],
   );
   let approved = 0;
   for (const row of dueRows) {
-    if (await isDateLocked(db, row.work_date)) continue;
+    if (await isDateLocked(db, row.work_date, scope)) continue;
     const staffUser = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [row.uid]);
-    if (staffUser && await findOtShiftConflict(db, staffUser, row.work_date, row.start_time, row.end_time)) continue;
-    await db.run(
+    if (staffUser && await findOtShiftConflict(db, staffUser, row.work_date, row.start_time, row.end_time, scope)) continue;
+    await sql.execute(
       `UPDATE ot_requests
        SET status = 'auto_approved', auto_approved_at = ?, approved_minutes = requested_minutes,
            version = version + 1, updated_at = ?
-       WHERE id = ?`,
-      [nowIso, nowIso, row.id],
+       WHERE id = ? AND tenant_id = ?`,
+      [nowIso, nowIso, row.id, scope.tenantId],
     );
     await appendAuditLog(db, {
       actorId: "system-cron",
@@ -822,13 +866,15 @@ function parseOtFlags(raw: string | null | undefined): string[] {
 export async function autoClockOutForgottenOtAfterMidnight(
   db: SqlDatabase,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ closedOt: number }> {
+  const sql = sqlFromScope(db, scope);
   const kl = klParts(now);
-  const openRows = await db.all<OtRequestRow>(
+  const openRows = await sql.query<OtRequestRow>(
     `SELECT * FROM ot_requests
-     WHERE ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL
+     WHERE tenant_id = ? AND ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL
        AND work_date < ? AND status NOT IN ('rejected','cancelled')`,
-    [kl.date],
+    [scope.tenantId, kl.date],
   );
   if (openRows.length === 0) {
     console.info("auto_ot_clock_out skipped: no previous-day open OT punches", { todayKl: kl.date });
@@ -850,7 +896,7 @@ export async function autoClockOutForgottenOtAfterMidnight(
       });
       continue;
     }
-    if (await isDateLocked(db, row.work_date)) {
+    if (await isDateLocked(db, row.work_date, scope)) {
       console.info("auto_ot_clock_out skipped: month locked", { otId: row.id, uid: row.uid, workDate: row.work_date });
       continue;
     }
@@ -898,19 +944,19 @@ export async function autoClockOutForgottenOtAfterMidnight(
     if (!flags.includes(comment)) flags.push(comment);
     const nextReason = row.reason?.includes(comment) ? row.reason : `${row.reason ? `${row.reason} | ` : ""}${comment}`;
 
-    const res = await db.run(
+    const res = await sql.execute(
       `UPDATE ot_requests
        SET ot_clock_out_at = ?, ot_clock_out_time = ?, auto_closed = 1, verified_minutes = ?,
            ot_flags_json = ?, reason = ?, version = version + 1, updated_at = ?
-       WHERE id = ? AND ot_clock_out_at IS NULL AND version = ?`,
-      [new Date(endMs).toISOString(), row.end_time, verifiedMinutes, JSON.stringify(flags), nextReason, nowIso, row.id, row.version],
+       WHERE id = ? AND tenant_id = ? AND ot_clock_out_at IS NULL AND version = ?`,
+      [new Date(endMs).toISOString(), row.end_time, verifiedMinutes, JSON.stringify(flags), nextReason, nowIso, row.id, scope.tenantId, row.version],
     );
     if (res.changes !== 1) {
       console.info("auto_ot_clock_out skipped: concurrent OT clock-out already closed record", { otId: row.id, uid: row.uid });
       continue;
     }
     if (verifiedMinutes > 0) {
-      await syncLedgerOtHours(db, row.uid, row.work_date, verifiedMinutes / 60, row.day_type, row.multiplier, nowIso);
+      await syncLedgerOtHours(db, row.uid, row.work_date, verifiedMinutes / 60, row.day_type, row.multiplier, nowIso, scope);
     }
     if (existingAudit) {
       console.info("auto_ot_clock_out closed OT without duplicating existing audit_log", { otId: row.id, uid: row.uid });
@@ -944,8 +990,9 @@ async function scheduledShiftOnDateForOt(
   db: SqlDatabase,
   user: UserRecord,
   date: string,
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<ShiftWindow | null> {
-  return regularShiftOn(db, user, date);
+  return regularShiftOn(db, user, date, scope);
 }
 
 async function shiftStartsAfterOtClockIn(
@@ -953,13 +1000,14 @@ async function shiftStartsAfterOtClockIn(
   user: UserRecord,
   otClockInAt: string,
   now: Date,
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<ShiftWindow | null> {
   const today = klParts(now).date;
   const yesterday = addDays(today, -1);
   const clockInMs = Date.parse(otClockInAt);
   const candidates = [
-    await scheduledShiftOnDateForOt(db, user, yesterday),
-    await scheduledShiftOnDateForOt(db, user, today),
+    await scheduledShiftOnDateForOt(db, user, yesterday, scope),
+    await scheduledShiftOnDateForOt(db, user, today, scope),
   ].filter((s): s is ShiftWindow => Boolean(s && clockInMs < s.startMs && now.getTime() >= s.startMs));
   candidates.sort((a, b) => a.startMs - b.startMs);
   return candidates[0] ?? null;
@@ -996,11 +1044,14 @@ async function ensureShiftStartOtNotification(
 export async function autoClockOutOpenOtAtShiftStart(
   db: SqlDatabase,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ closedOt: number }> {
-  const openRows = await db.all<OtRequestRow>(
+  const sql = sqlFromScope(db, scope);
+  const openRows = await sql.query<OtRequestRow>(
     `SELECT * FROM ot_requests
-     WHERE ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL
+     WHERE tenant_id = ? AND ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL
        AND status NOT IN ('rejected','cancelled')`,
+    [scope.tenantId],
   );
   const nowIso = now.toISOString();
   let closedOt = 0;
@@ -1012,7 +1063,7 @@ export async function autoClockOutOpenOtAtShiftStart(
       console.info("auto_ot_clock_out_shift_start skipped: OT missing ot_clock_in_at", { otId: row.id, uid: row.uid });
       continue;
     }
-    if (await isDateLocked(db, row.work_date)) {
+    if (await isDateLocked(db, row.work_date, scope)) {
       console.info("auto_ot_clock_out_shift_start skipped: month locked", { otId: row.id, uid: row.uid, workDate: row.work_date });
       continue;
     }
@@ -1021,7 +1072,7 @@ export async function autoClockOutOpenOtAtShiftStart(
       console.info("auto_ot_clock_out_shift_start skipped: staff record missing", { otId: row.id, uid: row.uid });
       continue;
     }
-    const shift = await shiftStartsAfterOtClockIn(db, user, row.ot_clock_in_at, now);
+    const shift = await shiftStartsAfterOtClockIn(db, user, row.ot_clock_in_at, now, scope);
     if (!shift) {
       console.info("auto_ot_clock_out_shift_start skipped: no started shift after this OT clock-in", {
         otId: row.id,
@@ -1051,19 +1102,19 @@ export async function autoClockOutOpenOtAtShiftStart(
     if (!flags.includes("auto_ot_clock_out_shift_start")) flags.push("auto_ot_clock_out_shift_start");
     if (!flags.includes(comment)) flags.push(comment);
     const nextReason = row.reason?.includes(comment) ? row.reason : `${row.reason ? `${row.reason} | ` : ""}${comment}`;
-    const res = await db.run(
+    const res = await sql.execute(
       `UPDATE ot_requests
        SET ot_clock_out_at = ?, ot_clock_out_time = ?, auto_closed = 1, verified_minutes = ?,
            ot_flags_json = ?, reason = ?, version = version + 1, updated_at = ?
-       WHERE id = ? AND ot_clock_out_at IS NULL AND version = ?`,
-      [closeUtc.toISOString(), shift.start, verifiedMinutes, JSON.stringify(flags), nextReason, nowIso, row.id, row.version],
+       WHERE id = ? AND tenant_id = ? AND ot_clock_out_at IS NULL AND version = ?`,
+      [closeUtc.toISOString(), shift.start, verifiedMinutes, JSON.stringify(flags), nextReason, nowIso, row.id, scope.tenantId, row.version],
     );
     if (res.changes !== 1) {
       console.info("auto_ot_clock_out_shift_start skipped: concurrent OT clock-out already closed record", { otId: row.id, uid: row.uid });
       continue;
     }
     if (verifiedMinutes > 0) {
-      await syncLedgerOtHours(db, row.uid, row.work_date, verifiedMinutes / 60, row.day_type, row.multiplier, nowIso);
+      await syncLedgerOtHours(db, row.uid, row.work_date, verifiedMinutes / 60, row.day_type, row.multiplier, nowIso, scope);
     }
     if (existingAudit) {
       console.info("auto_ot_clock_out_shift_start closed OT without duplicating existing audit_log", { otId: row.id, uid: row.uid });
@@ -1092,9 +1143,10 @@ export async function autoClockOutOpenOtAtShiftStart(
     closedOt += 1;
   }
 
-  const closedAtStart = await db.all<OtRequestRow>(
+  const closedAtStart = await sql.query<OtRequestRow>(
     `SELECT * FROM ot_requests
-     WHERE ot_clock_out_at IS NOT NULL AND ot_flags_json LIKE '%auto_ot_clock_out_shift_start%'`,
+     WHERE tenant_id = ? AND ot_clock_out_at IS NOT NULL AND ot_flags_json LIKE '%auto_ot_clock_out_shift_start%'`,
+    [scope.tenantId],
   );
   for (const row of closedAtStart) {
     const shiftStart = row.ot_clock_out_time || "";
@@ -1111,9 +1163,11 @@ export async function autoClockOutOpenOtAtShiftStart(
  * Cron helper: regular approved OT ends automatically at its approved finish time.
  * Emergency OT is never auto-closed. Respects month lock.
  */
-export async function autoCloseOpenOt(db: SqlDatabase, now = new Date()): Promise<{ closedOt: number }> {
-  const openRows = await db.all<OtRequestRow>(
-    "SELECT * FROM ot_requests WHERE ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL AND is_emergency = 0",
+export async function autoCloseOpenOt(db: SqlDatabase, now = new Date(), scope: OpsTenantScope = defaultOpsScope()): Promise<{ closedOt: number }> {
+  const sql = sqlFromScope(db, scope);
+  const openRows = await sql.query<OtRequestRow>(
+    "SELECT * FROM ot_requests WHERE tenant_id = ? AND ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL AND is_emergency = 0",
+    [scope.tenantId],
   );
   const nowIso = now.toISOString();
   let closedOt = 0;
@@ -1121,23 +1175,23 @@ export async function autoCloseOpenOt(db: SqlDatabase, now = new Date()): Promis
     if (!row.ot_clock_in_at) continue;
     const { endMs } = windowBoundsUtc(row.work_date, row.start_time, row.end_time);
     if (now.getTime() < endMs) continue;
-    if (await isDateLocked(db, row.work_date)) continue;
+    if (await isDateLocked(db, row.work_date, scope)) continue;
 
     const closeUtc = new Date(Math.max(endMs, Date.parse(row.ot_clock_in_at)));
     const close = klParts(closeUtc);
     const verifiedMinutes = verifiedOtMinutes(row, closeUtc);
     const flags: string[] = JSON.parse(row.ot_flags_json || "[]");
     if (!flags.includes("ot_auto_closed")) flags.push("ot_auto_closed");
-    const res = await db.run(
+    const res = await sql.execute(
       `UPDATE ot_requests
        SET ot_clock_out_at = ?, ot_clock_out_time = ?, auto_closed = 1, verified_minutes = ?,
            ot_flags_json = ?, version = version + 1, updated_at = ?
-       WHERE id = ? AND ot_clock_out_at IS NULL AND version = ?`,
-      [close.iso, close.time, verifiedMinutes, JSON.stringify(flags), nowIso, row.id, row.version],
+       WHERE id = ? AND tenant_id = ? AND ot_clock_out_at IS NULL AND version = ?`,
+      [close.iso, close.time, verifiedMinutes, JSON.stringify(flags), nowIso, row.id, scope.tenantId, row.version],
     );
     if (res.changes !== 1) continue;
     if (verifiedMinutes > 0) {
-      await syncLedgerOtHours(db, row.uid, row.work_date, verifiedMinutes / 60, row.day_type, row.multiplier, nowIso);
+      await syncLedgerOtHours(db, row.uid, row.work_date, verifiedMinutes / 60, row.day_type, row.multiplier, nowIso, scope);
     }
     await appendAuditLog(db, {
       actorId: "system-cron",

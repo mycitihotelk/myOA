@@ -67,6 +67,7 @@ export async function listHousekeepingShiftStaff(
   db: SqlDatabase,
   actor: SessionUser,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   const allowed =
     canManageHousekeepingDispatch(actor) ||
@@ -84,12 +85,12 @@ export async function listHousekeepingShiftStaff(
      ORDER BY name ASC`,
   );
   const rosterRows = await db.all<RosterRow>(
-    "SELECT * FROM rosters WHERE year_month = ?",
-    [yearMonth],
+    "SELECT * FROM rosters WHERE tenant_id = ? AND year_month = ?",
+    [scope.tenantId, yearMonth],
   );
   const rosterByUid = new Map(rosterRows.map((r) => [r.uid, r]));
   const holidays = await loadHolidayMap(db);
-  const shifts = await db.all<ShiftRow>("SELECT * FROM shifts");
+  const shifts = await db.all<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ?", [scope.tenantId]);
   const shiftByCode = new Map(shifts.map((s) => [s.code, s]));
 
   // Today's effective day = weekly pattern + default shift, with published roster overrides and
@@ -109,7 +110,7 @@ export async function listHousekeepingShiftStaff(
   for (const u of hkUsers) {
     if (!isHkCleaningStaff(u)) continue;
     const roster = rosterByUid.get(u.uid) ?? null;
-    const eff = await resolveEffectiveDay(db, u, todayYmd, false, { holidays, roster });
+    const eff = await resolveEffectiveDay(db, u, todayYmd, false, { holidays, roster }, scope);
     if (eff.dayType !== "W" || eff.resigned) continue;
     const shift = eff.shiftCode ? shiftByCode.get(eff.shiftCode) : undefined;
     staff.push({
@@ -1053,8 +1054,8 @@ export async function getDailyOwnerKpiDashboard(db: SqlDatabase, date?: string, 
       ),
       sql.queryOne<{ cnt: number; late_cnt: number }>(
         `SELECT COUNT(*) AS cnt, SUM(CASE WHEN late_minutes > 0 THEN 1 ELSE 0 END) AS late_cnt
-         FROM attendance_daily_ledger WHERE work_date = ? AND clock_in_at IS NOT NULL`,
-        [targetDate],
+         FROM attendance_daily_ledger WHERE tenant_id = ? AND work_date = ? AND clock_in_at IS NOT NULL`,
+        [scope.tenantId, targetDate],
       ),
       sql.queryOne<{ cnt: number; urgent_cnt: number }>(
         `SELECT COUNT(*) AS cnt, SUM(CASE WHEN priority = 'urgent' THEN 1 ELSE 0 END) AS urgent_cnt
@@ -1062,10 +1063,12 @@ export async function getDailyOwnerKpiDashboard(db: SqlDatabase, date?: string, 
         [scope.tenantId],
       ),
       sql.queryOne<{ cnt: number }>(
-        "SELECT COUNT(*) AS cnt FROM ot_requests WHERE status IN ('pending_hod','pending_hm')",
+        "SELECT COUNT(*) AS cnt FROM ot_requests WHERE tenant_id = ? AND status IN ('pending_hod','pending_hm')",
+        [scope.tenantId],
       ),
       sql.queryOne<{ cnt: number }>(
-        "SELECT COUNT(*) AS cnt FROM leave_requests WHERE status IN ('pending_hod','pending_hm','pending_hr')",
+        "SELECT COUNT(*) AS cnt FROM leave_requests WHERE tenant_id = ? AND status IN ('pending_hod','pending_hm','pending_hr')",
+        [scope.tenantId],
       ),
       sql.queryOne<{ cnt: number }>(
         "SELECT COUNT(*) AS cnt FROM linen_vendor_batches WHERE tenant_id = ? AND status = 'disputed'",

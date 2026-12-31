@@ -487,6 +487,191 @@ await runTest("OpsEventBus receives versioned HK PCI maintenance and guest-reque
   f.sqlite.close();
 });
 
+await runTest("ported attendance roster leave OT routes work under Skyshot /ops prefix", async () => {
+  const f = await fixture();
+  const sql = createSqlAdapterFromSqlDatabase(f.db);
+  const eventBus = createInMemoryEventBus();
+  const ops = createOpsApp({
+    sql,
+    db: f.db,
+    eventBus,
+    now: NOW,
+    resolveContext: async ({ request, db }) => {
+      const auth = request.headers.get("authorization") ?? "";
+      const token = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+      const me = await handleRequest(db, new Request("https://myoa.local/api/auth/me", {
+        headers: { authorization: "Bearer " + token },
+      }), {}, NOW);
+      if (me.status !== 200) return null;
+      const body = await me.json();
+      return requestContextFromSessionUser(body.user, { tenantId: "skyshot-tenant", propertyId: "skyshot-property" });
+    },
+  });
+  const parent = new Hono();
+  parent.route("/ops", ops);
+
+  const shift = await parent.request("https://skyshot.local/ops/api/shifts", {
+    method: "POST",
+    headers: { authorization: "Bearer " + f.tokens.hkHod, "content-type": "application/json" },
+    body: JSON.stringify({ code: "MORN", name: "Morning", department: "Housekeeping", startTime: "08:00", endTime: "17:00", breakMinutes: 60 }),
+  });
+  assert.equal(shift.status, 201);
+
+  const draft = await parent.request("https://skyshot.local/ops/api/rosters/draft", {
+    method: "POST",
+    headers: { authorization: "Bearer " + f.tokens.hkHod, "content-type": "application/json" },
+    body: JSON.stringify({ uid: "fw-hk", yearMonth: "2026-12", days: { "2026-12-20": { dayType: "W", shiftCode: "MORN" } } }),
+  });
+  assert.equal(draft.status, 200);
+  const draftBody = await draft.json();
+  assert.equal(draftBody.roster.uid, "fw-hk");
+  assert.equal(draftBody.roster.tenant_id, undefined);
+
+  const published = await parent.request("https://skyshot.local/ops/api/rosters/publish", {
+    method: "POST",
+    headers: { authorization: "Bearer " + f.tokens.hkHod, "content-type": "application/json" },
+    body: JSON.stringify({ uids: ["fw-hk"], yearMonth: "2026-12" }),
+  });
+  assert.equal(published.status, 200);
+
+  const leave = await parent.request("https://skyshot.local/ops/api/leave", {
+    method: "POST",
+    headers: { authorization: "Bearer " + f.tokens.hk, "content-type": "application/json" },
+    body: JSON.stringify({ leaveType: "AL", startDate: "2026-12-28", endDate: "2026-12-28", days: 1, reason: "Family" }),
+  });
+  assert.equal(leave.status, 201);
+  const leaveBody = await leave.json();
+  assert.equal(leaveBody.leave.tenant_id, undefined);
+
+  const ot = await parent.request("https://skyshot.local/ops/api/ot", {
+    method: "POST",
+    headers: { authorization: "Bearer " + f.tokens.hk, "content-type": "application/json" },
+    body: JSON.stringify({ workDate: "2026-12-21", startTime: "18:00", endTime: "20:00", reason: "Late rooms" }),
+  });
+  assert.equal(ot.status, 201);
+
+  const today = await parent.request("https://skyshot.local/ops/api/attendance/today", {
+    headers: { authorization: "Bearer " + f.tokens.hk },
+  });
+  assert.equal(today.status, 200);
+
+  const rosterRow = await f.db.first("SELECT tenant_id FROM rosters WHERE uid = ? AND year_month = ?", ["fw-hk", "2026-12"]);
+  assert.equal(rosterRow.tenant_id, "skyshot-tenant");
+  const leaveRow = await f.db.first("SELECT tenant_id FROM leave_requests WHERE id = ?", [leaveBody.leave.id]);
+  assert.equal(leaveRow.tenant_id, "skyshot-tenant");
+  f.sqlite.close();
+});
+
+await runTest("tenant A cannot read or mutate tenant B attendance, rosters, leave requests, or OT requests", async () => {
+  const f = await fixture();
+  const tenantA = tenantApp(f, "tenant-a");
+  const tenantB = tenantApp(f, "tenant-b");
+
+  const shiftA = await opsCall(tenantA, "POST", "/api/shifts", f.tokens.hkHod, {
+    code: "MORN", name: "Morning", department: "Housekeeping", startTime: "08:00", endTime: "17:00",
+  });
+  assert.equal(shiftA.status, 201);
+
+  const draftA = await opsCall(tenantA, "POST", "/api/rosters/draft", f.tokens.hkHod, {
+    uid: "fw-hk", yearMonth: "2026-12", days: { "2026-12-20": { dayType: "W", shiftCode: "MORN" } },
+  });
+  assert.equal(draftA.status, 200);
+
+  const leaveA = await opsCall(tenantA, "POST", "/api/leave", f.tokens.hk, {
+    leaveType: "AL", startDate: "2026-12-28", endDate: "2026-12-28", days: 1, reason: "A leave",
+  });
+  assert.equal(leaveA.status, 201);
+  const leaveABody = await leaveA.json();
+
+  const otA = await opsCall(tenantA, "POST", "/api/ot", f.tokens.hk, {
+    workDate: "2026-12-21", startTime: "18:00", endTime: "20:00", reason: "A OT",
+  });
+  assert.equal(otA.status, 201);
+  const otABody = await otA.json();
+
+  const clockA = await opsCall(tenantA, "POST", "/api/attendance/clock", f.tokens.hk, {
+    action: "in", geo: { lat: 3.151217, lng: 101.696186, accuracyM: 10 },
+  });
+  assert.equal(clockA.status, 200);
+  const clockABody = await clockA.json();
+
+  const rostersB = await opsCall(tenantB, "GET", "/api/rosters?yearMonth=2026-12", f.tokens.hkHod);
+  const rostersBBody = await rostersB.json();
+  assert.equal(rostersBBody.rosters.length, 0);
+
+  const leaveListB = await opsCall(tenantB, "GET", "/api/leave", f.tokens.hm);
+  const leaveListBBody = await leaveListB.json();
+  assert.equal(leaveListBBody.leaves.length, 0);
+
+  const leaveDecideB = await opsCall(tenantB, "POST", "/api/leave/" + leaveABody.leave.id + "/approve", f.tokens.hkHod);
+  assert.equal(leaveDecideB.status, 404);
+
+  const otListB = await opsCall(tenantB, "GET", "/api/ot", f.tokens.hm);
+  const otListBBody = await otListB.json();
+  assert.equal(otListBBody.otRequests.length, 0);
+
+  const otDecideB = await opsCall(tenantB, "POST", "/api/ot/" + otABody.ot.id + "/approve", f.tokens.hkHod, { reason: "cross" });
+  assert.equal(otDecideB.status, 404);
+
+  const todayB = await opsCall(tenantB, "GET", "/api/attendance/today", f.tokens.hk);
+  const todayBBody = await todayB.json();
+  assert.equal(todayBBody.ledger, null);
+
+  const adjustB = await opsCall(tenantB, "PATCH", "/api/attendance/ledger/" + clockABody.ledger.id, f.tokens.hkHod, {
+    clockInTime: "09:00", reason: "cross tenant",
+  });
+  assert.equal(adjustB.status, 404);
+
+  const leaveRow = await f.db.first("SELECT status, tenant_id FROM leave_requests WHERE id = ?", [leaveABody.leave.id]);
+  assert.equal(leaveRow.status, "pending_hod");
+  assert.equal(leaveRow.tenant_id, "tenant-a");
+  const otRow = await f.db.first("SELECT status, tenant_id FROM ot_requests WHERE id = ?", [otABody.ot.id]);
+  assert.equal(otRow.tenant_id, "tenant-a");
+  f.sqlite.close();
+});
+
+await runTest("OpsEventBus receives versioned roster.confirmed after DB commit", async () => {
+  const f = await fixture();
+  const sql = createSqlAdapterFromSqlDatabase(f.db);
+  const eventBus = createInMemoryEventBus();
+  const app = createOpsApp({ sql, db: f.db, eventBus, now: NOW });
+
+  const shift = await opsCall(app, "POST", "/api/shifts", f.tokens.hkHod, {
+    code: "MORN", name: "Morning", department: "Housekeeping", startTime: "08:00", endTime: "17:00",
+  });
+  assert.equal(shift.status, 201);
+
+  const draft = await opsCall(app, "POST", "/api/rosters/draft", f.tokens.hkHod, {
+    uid: "fw-hk", yearMonth: "2026-12", days: { "2026-12-20": { dayType: "W", shiftCode: "MORN" } },
+  });
+  assert.equal(draft.status, 200);
+
+  const published = await opsCall(app, "POST", "/api/rosters/publish", f.tokens.hkHod, {
+    uids: ["fw-hk"], yearMonth: "2026-12",
+  });
+  assert.equal(published.status, 200);
+  const publishedBody = await published.json();
+  assert.equal(publishedBody.publishedCount, 1);
+
+  const row = await f.db.first("SELECT status, version, tenant_id FROM rosters WHERE uid = ? AND year_month = ?", ["fw-hk", "2026-12"]);
+  assert.equal(row.status, "published");
+  assert.equal(row.tenant_id, "myciti");
+
+  const confirmed = eventBus.published.find((e) => e.topic === "roster.confirmed");
+  assert.ok(confirmed);
+  assert.equal(confirmed.version, 1);
+  assert.equal(confirmed.tenantId, "myciti");
+  assert.equal(confirmed.propertyId, "myciti-kl");
+  assert.equal(confirmed.idempotencyKey, "roster.confirmed:myciti:2026-12:fw-hk:" + row.version);
+  assert.equal(confirmed.actorId, "fw-hk-hod");
+  assert.equal(confirmed.occurredAt, NOW.toISOString());
+  assert.equal(confirmed.payload.yearMonth, "2026-12");
+  assert.deepEqual(confirmed.payload.uids, ["fw-hk"]);
+  assert.equal(confirmed.payload.publishedCount, 1);
+  assert.equal(confirmed.payload.publishedBy, "fw-hk-hod");
+  f.sqlite.close();
+});
+
 const failed = results.filter((r) => !r.pass);
 console.log("framework-contract: " + (results.length - failed.length) + " passed, " + failed.length + " failed");
 process.exit(failed.length ? 1 : 0);

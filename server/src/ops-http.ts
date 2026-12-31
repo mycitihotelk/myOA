@@ -124,7 +124,7 @@ export function mountOpsModuleRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
 
   app.get("/api/housekeeping/shift-staff", async (c) => {
     const { db, actor, now, scope, request } = await withActor(c);
-    const shift = await listHousekeepingShiftStaff(db, actor, now);
+    const shift = await listHousekeepingShiftStaff(db, actor, now, scope);
     return jsonResponse(request, { ...shift, workflow: await getWorkflow(db, actor, now, scope) });
   });
   app.get("/api/housekeeping/workflow", async (c) => {

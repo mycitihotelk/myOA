@@ -7,6 +7,7 @@ import { autoClockOutForgottenOtAfterMidnight, autoClockOutOpenOtAtShiftStart, a
 import { isNonStaff, parseUserRoles } from "./rbac.ts";
 import { lockDailyShiftSnapshots, resolveEffectiveDay, type RosterRow, type ShiftRow } from "./rosters.ts";
 import { loadHolidayMap } from "./holidays.ts";
+import { defaultOpsScope, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
 import type { UserRecord } from "./types.ts";
 
 export interface MissedClockInResult {
@@ -22,25 +23,26 @@ export interface MissedClockInResult {
  * - Handles late-night shifts crossing midnight (checks yesterday's late-night shift when hour < 3).
  * - Atomically inserts missed_clock_in_reminders + notification in one DB batch.
  */
-export async function runMissedClockInReminders(db: SqlDatabase, now = new Date()): Promise<MissedClockInResult> {
+export async function runMissedClockInReminders(db: SqlDatabase, now = new Date(), scope: OpsTenantScope = defaultOpsScope()): Promise<MissedClockInResult> {
+  const sql = sqlFromScope(db, scope);
   const kl = klParts(now);
   const nowMin = kl.hour * 60 + kl.minute;
   const yesterday = addDays(kl.date, -1);
 
   const [users, shifts, todayLedgers, todayReminders, approvedLeaves, holidays] = await Promise.all([
     db.all<UserRecord>("SELECT * FROM users WHERE active = 1 AND pending = 0"),
-    db.all<ShiftRow>("SELECT * FROM shifts WHERE active = 1"),
-    db.all<{ uid: string; work_date: string; clock_in_at: string | null }>(
-      "SELECT uid, work_date, clock_in_at FROM attendance_daily_ledger WHERE work_date IN (?, ?) AND clock_in_at IS NOT NULL",
-      [kl.date, yesterday],
+    sql.query<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND active = 1", [scope.tenantId]),
+    sql.query<{ uid: string; work_date: string; clock_in_at: string | null }>(
+      "SELECT uid, work_date, clock_in_at FROM attendance_daily_ledger WHERE tenant_id = ? AND work_date IN (?, ?) AND clock_in_at IS NOT NULL",
+      [scope.tenantId, kl.date, yesterday],
     ),
-    db.all<{ uid: string; work_date: string }>(
-      "SELECT uid, work_date FROM missed_clock_in_reminders WHERE work_date IN (?, ?)",
-      [kl.date, yesterday],
+    sql.query<{ uid: string; work_date: string }>(
+      "SELECT uid, work_date FROM missed_clock_in_reminders WHERE tenant_id = ? AND work_date IN (?, ?)",
+      [scope.tenantId, kl.date, yesterday],
     ),
-    db.all<{ uid: string; start_date: string; end_date: string }>(
-      "SELECT uid, start_date, end_date FROM leave_requests WHERE status = 'approved' AND start_date <= ? AND end_date >= ?",
-      [kl.date, yesterday],
+    sql.query<{ uid: string; start_date: string; end_date: string }>(
+      "SELECT uid, start_date, end_date FROM leave_requests WHERE tenant_id = ? AND status = 'approved' AND start_date <= ? AND end_date >= ?",
+      [scope.tenantId, kl.date, yesterday],
     ),
     loadHolidayMap(db),
   ]);
@@ -52,9 +54,9 @@ export async function runMissedClockInReminders(db: SqlDatabase, now = new Date(
 
   // Preload current month rosters in one query
   const yearMonths = [...new Set([kl.date.slice(0, 7), yesterday.slice(0, 7)])];
-  const rosterRows = await db.all<RosterRow>(
-    `SELECT * FROM rosters WHERE year_month IN (${yearMonths.map(() => "?").join(",")})`,
-    yearMonths,
+  const rosterRows = await sql.query<RosterRow>(
+    `SELECT * FROM rosters WHERE tenant_id = ? AND year_month IN (${yearMonths.map(() => "?").join(",")})`,
+    [scope.tenantId, ...yearMonths],
   );
   const rosterByKey = new Map(rosterRows.map((r) => [`${r.uid}|${r.year_month}`, r]));
 
@@ -74,7 +76,7 @@ export async function runMissedClockInReminders(db: SqlDatabase, now = new Date(
       if (remindedSet.has(`${user.uid}|${checkDate}`)) continue;
 
       const roster = rosterByKey.get(`${user.uid}|${checkDate.slice(0, 7)}`) ?? null;
-      const eff = await resolveEffectiveDay(db, user, checkDate, false, { holidays, roster });
+      const eff = await resolveEffectiveDay(db, user, checkDate, false, { holidays, roster }, scope);
       if (eff.dayType !== "W" || !eff.shiftCode) continue;
 
       const shift = shiftByCode.get(eff.shiftCode);
@@ -88,8 +90,8 @@ export async function runMissedClockInReminders(db: SqlDatabase, now = new Date(
       // M154: Commit reminder deduplication row and notification atomically
       await db.batch([
         {
-          sql: "INSERT OR IGNORE INTO missed_clock_in_reminders (id, uid, work_date, shift_code, sent_at) VALUES (?, ?, ?, ?, ?)",
-          params: [crypto.randomUUID(), user.uid, checkDate, shift.code, kl.iso],
+          sql: "INSERT OR IGNORE INTO missed_clock_in_reminders (id, tenant_id, uid, work_date, shift_code, sent_at) VALUES (?, ?, ?, ?, ?, ?)",
+          params: [crypto.randomUUID(), scope.tenantId, user.uid, checkDate, shift.code, kl.iso],
         },
         {
           sql: `INSERT INTO notifications (id, uid, kind, title, body, ref_type, ref_id, created_at)
@@ -115,10 +117,12 @@ export async function runMissedClockInReminders(db: SqlDatabase, now = new Date(
 const EOT_REMINDER_INTERVAL_MS = 30 * 60_000;
 
 /** Reminds staff every 30 minutes once an open EOT has run past its expected end time. */
-export async function runEotClockOutReminders(db: SqlDatabase, now = new Date()): Promise<{ sent: number }> {
-  const rows = await db.all<OtRequestRow>(
+export async function runEotClockOutReminders(db: SqlDatabase, now = new Date(), scope: OpsTenantScope = defaultOpsScope()): Promise<{ sent: number }> {
+  const sql = sqlFromScope(db, scope);
+  const rows = await sql.query<OtRequestRow>(
     `SELECT * FROM ot_requests
-     WHERE is_emergency = 1 AND ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL AND status NOT IN ('rejected','cancelled')`,
+     WHERE tenant_id = ? AND is_emergency = 1 AND ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL AND status NOT IN ('rejected','cancelled')`,
+    [scope.tenantId],
   );
   let sent = 0;
   const nowIso = now.toISOString();
@@ -127,10 +131,10 @@ export async function runEotClockOutReminders(db: SqlDatabase, now = new Date())
     const anchor = Math.max(windowBoundsUtc(row.work_date, row.start_time, row.end_time).endMs, Date.parse(row.ot_clock_in_at));
     const last = row.eot_last_reminder_at ? Date.parse(row.eot_last_reminder_at) : anchor;
     if (now.getTime() - last < EOT_REMINDER_INTERVAL_MS) continue;
-    const claimed = await db.run(
+    const claimed = await sql.execute(
       `UPDATE ot_requests SET eot_last_reminder_at = ?
-       WHERE id = ? AND ot_clock_out_at IS NULL AND eot_last_reminder_at IS ?`,
-      [nowIso, row.id, row.eot_last_reminder_at ?? null],
+       WHERE id = ? AND tenant_id = ? AND ot_clock_out_at IS NULL AND eot_last_reminder_at IS ?`,
+      [nowIso, row.id, scope.tenantId, row.eot_last_reminder_at ?? null],
     );
     if (claimed.changes !== 1) continue;
     await db.run(

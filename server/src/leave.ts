@@ -3,6 +3,7 @@ import { addDays, ApiError, isValidIsoDate, klParts, type SqlDatabase, type SqlS
 import { getLaborLawEntitlements, isLaborLawLeaveType, LABOR_LAW_LEAVE_LABELS, type LaborLawLeaveType } from "./labor-law-leave.ts";
 import { canGiveHmFinalApproval, canManageDepartment, canViewStatutoryLeaveEntitlements, hasRole, isAdminLike, hasRoleInDepartment, isManagerLike, isNonStaff, parseUserRoles } from "./rbac.ts";
 import { periodKeyForDate, salaryCutoffFromDb } from "./rosters.ts";
+import { defaultOpsScope, omitTenantId, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
 import { preferredStaffName, type SessionUser, type UserRecord } from "./types.ts";
 import { countLeaveDays, inclusiveCalendarDays, leaveDaysInYear, loadHolidayDateSet } from "./leave-days.ts";
 
@@ -89,8 +90,8 @@ function storedDaysInYear(
 }
 
 /** M124: Single-query month-lock check across a date range instead of 1 query per day. */
-export async function assertRangeNotLocked(db: SqlDatabase, startDate: string, endDate: string): Promise<void> {
-  const lockedRows = await db.all<{ period_key: string }>("SELECT period_key FROM month_locks");
+export async function assertRangeNotLocked(db: SqlDatabase, startDate: string, endDate: string, scope: OpsTenantScope = defaultOpsScope()): Promise<void> {
+  const lockedRows = await sqlFromScope(db, scope).query<{ period_key: string }>("SELECT period_key FROM month_locks WHERE tenant_id = ?", [scope.tenantId]);
   if (lockedRows.length === 0) return;
   const lockedSet = new Set(lockedRows.map((r) => r.period_key));
   const checked = new Set<string>();
@@ -144,15 +145,16 @@ export function annualUsageInYear(rows: ReadonlyArray<Pick<LeaveRequestRow, "lea
   return used;
 }
 
-export async function getLeaveBalances(db: SqlDatabase, uid: string, year?: number, now = new Date()): Promise<LeaveBalanceSummary> {
-  const user = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [uid]);
+export async function getLeaveBalances(db: SqlDatabase, uid: string, year?: number, now = new Date(), scope: OpsTenantScope = defaultOpsScope()): Promise<LeaveBalanceSummary> {
+  const sql = sqlFromScope(db, scope);
+  const user = await sql.queryOne<UserRecord>("SELECT * FROM users WHERE uid = ?", [uid]);
   if (!user) throw new ApiError(404, "USER_NOT_FOUND", "User not found.");
 
   const currentYear = Number(klParts(now).date.slice(0, 4));
   const targetYear = year ?? currentYear;
-  const deduction = await db.first<{ days_settled: number }>(
-    "SELECT days_settled FROM leave_year_end_settlements WHERE uid = ? AND closing_year = ? AND option = 'deduct_next_year'",
-    [uid, targetYear - 1],
+  const deduction = await sql.queryOne<{ days_settled: number }>(
+    "SELECT days_settled FROM leave_year_end_settlements WHERE tenant_id = ? AND uid = ? AND closing_year = ? AND option = 'deduct_next_year'",
+    [scope.tenantId, uid, targetYear - 1],
   );
   const carryForward = carriedForwardFor(user, targetYear, currentYear, deduction?.days_settled);
   const consolidated = user.al_entitlement + carryForward;
@@ -162,11 +164,11 @@ export async function getLeaveBalances(db: SqlDatabase, uid: string, year?: numb
   const yearEnd = `${targetYear}-12-31`;
 
   // M114: Fetch any leave overlapping the target year, then apportion exact days in targetYear
-  const rows = await db.all<{ leave_type: LeaveType; status: string; start_date: string; end_date: string; half_day: string | null; days: number }>(
+  const rows = await sql.query<{ leave_type: LeaveType; status: string; start_date: string; end_date: string; half_day: string | null; days: number }>(
     `SELECT leave_type, status, start_date, end_date, half_day, days FROM leave_requests
-     WHERE uid = ? AND status NOT IN ('rejected','cancelled')
+     WHERE tenant_id = ? AND uid = ? AND status NOT IN ('rejected','cancelled')
        AND start_date <= ? AND end_date >= ?`,
-    [uid, yearEnd, yearStart],
+    [scope.tenantId, uid, yearEnd, yearStart],
   );
 
   const tally = (type: LeaveType) => {
@@ -260,9 +262,10 @@ export async function listLeaveRequests(
   db: SqlDatabase,
   actor: SessionUser,
   options: { status?: string; department?: string; uid?: string; pendingOnly?: boolean; month?: string; leaveType?: string; limit?: number } = {},
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<LeaveRequestRow[]> {
-  const where: string[] = [];
-  const params: unknown[] = [];
+  const where: string[] = ["tenant_id = ?"];
+  const params: unknown[] = [scope.tenantId];
   const limit = options.limit ?? LEAVE_LIST_DEFAULT_LIMIT;
   if (!Number.isInteger(limit) || limit < 1 || limit > LEAVE_LIST_MAX_LIMIT) {
     throw new ApiError(400, "INVALID_LIMIT", `limit must be an integer from 1 to ${LEAVE_LIST_MAX_LIMIT}.`);
@@ -309,23 +312,25 @@ export async function listLeaveRequests(
     }
   }
 
-  const sql = `SELECT * FROM leave_requests ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT ?`;
-  const all = await db.all<LeaveRequestRow>(sql, [...params, limit]);
+  const query = `SELECT * FROM leave_requests ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT ?`;
+  const all = await sqlFromScope(db, scope).query<LeaveRequestRow>(query, [...params, limit]);
   const rows = isManagerLike(actor)
     ? all
     : hasRole(actor, "supervisor")
     ? all.filter((r) => r.uid === actor.uid || canManageDepartment(actor, r.department))
     : all.filter((r) => r.uid === actor.uid);
   const withApprovers = await withCurrentApprover(db, rows);
-  return canViewStatutoryLeaveEntitlements(actor) ? withStatutoryChecks(db, withApprovers) : withApprovers;
+  const checked = canViewStatutoryLeaveEntitlements(actor) ? await withStatutoryChecks(db, withApprovers, scope) : withApprovers;
+  return checked.map((row) => omitTenantId(row as unknown as Record<string, unknown>) as unknown as LeaveRequestRow);
 }
 
-async function withStatutoryChecks(db: SqlDatabase, rows: LeaveRequestRow[]): Promise<LeaveRequestRow[]> {
+async function withStatutoryChecks(db: SqlDatabase, rows: LeaveRequestRow[], scope: OpsTenantScope = defaultOpsScope()): Promise<LeaveRequestRow[]> {
   const targets = rows.filter((r) => r.status.startsWith("pending_") && (isLaborLawLeaveType(r.leave_type) || r.leave_type === "MRL"));
   if (targets.length === 0) return rows;
   const entitled = await getLaborLawEntitlements(db);
-  const approved = await db.all<LeaveRequestRow>(
-    "SELECT * FROM leave_requests WHERE status = 'approved' AND leave_type IN ('MC','HOSP','ML','PL','CL','MRL')",
+  const approved = await sqlFromScope(db, scope).query<LeaveRequestRow>(
+    "SELECT * FROM leave_requests WHERE tenant_id = ? AND status = 'approved' AND leave_type IN ('MC','HOSP','ML','PL','CL','MRL')",
+    [scope.tenantId],
   );
   const applicants = await db.all<UserRecord>("SELECT * FROM users");
   const byUid = new Map(applicants.map((u) => [u.uid, u]));
@@ -391,7 +396,9 @@ export async function applyLeave(
     reason?: string;
   },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<LeaveRequestRow> {
+  const sql = sqlFromScope(db, scope);
   const targetUid = input.targetUid?.trim() && input.targetUid.trim() !== actor.uid ? input.targetUid.trim() : actor.uid;
 
 
@@ -436,7 +443,7 @@ export async function applyLeave(
     throw new ApiError(400, "INVALID_HALF_DAY", "Half-day leave must have matching startDate and endDate.");
   }
 
-  await assertRangeNotLocked(db, input.startDate, input.endDate);
+  await assertRangeNotLocked(db, input.startDate, input.endDate, scope);
 
   const holidays = await loadHolidayDateSet(db);
   const serverDays = countLeaveDays(input.startDate, input.endDate, input.halfDay ?? null, input.leaveType, holidays);
@@ -481,11 +488,11 @@ export async function applyLeave(
 
   // M023: Serialize overlap + balance checks + insert per applicant
   return withLeaveUserLock(db, targetUid, async () => {
-    const overlaps = await db.all<LeaveRequestRow>(
+    const overlaps = await sql.query<LeaveRequestRow>(
       `SELECT * FROM leave_requests
-       WHERE uid = ? AND status NOT IN ('rejected', 'cancelled')
+       WHERE tenant_id = ? AND uid = ? AND status NOT IN ('rejected', 'cancelled')
          AND start_date <= ? AND end_date >= ?`,
-      [targetUid, input.endDate, input.startDate],
+      [scope.tenantId, targetUid, input.endDate, input.startDate],
     );
     for (const ov of overlaps) {
       if (!input.halfDay || !ov.half_day || ov.half_day === input.halfDay) {
@@ -500,7 +507,7 @@ export async function applyLeave(
       const yrDays = daysInYear(input.startDate, input.endDate, input.halfDay ?? null, yr, input.leaveType, holidays);
       if (yrDays <= 0) continue;
       const checkDays = startYear === endYear ? Math.max(yrDays, input.days ?? yrDays) : yrDays;
-      const balances = await getLeaveBalances(db, targetUid, yr, now);
+      const balances = await getLeaveBalances(db, targetUid, yr, now, scope);
       if (input.leaveType === "AL" && checkDays > balances.al.available) {
         throw new ApiError(409, "INSUFFICIENT_AL_BALANCE", `Insufficient Annual Leave balance for ${yr} (available: ${balances.al.available} days).`);
       }
@@ -533,10 +540,11 @@ export async function applyLeave(
       [
         {
           sql: `INSERT INTO leave_requests
-            (id, uid, department, leave_type, start_date, end_date, half_day, days, status, mc_r2_key, reason, created_at, updated_at, is_backdated)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            (id, tenant_id, uid, department, leave_type, start_date, end_date, half_day, days, status, mc_r2_key, reason, created_at, updated_at, is_backdated)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           params: [
             id,
+            scope.tenantId,
             targetUid,
             applicant.department,
             input.leaveType,
@@ -564,9 +572,9 @@ export async function applyLeave(
       },
     );
 
-    const saved = await db.first<LeaveRequestRow>("SELECT * FROM leave_requests WHERE id = ?", [id]);
+    const saved = await sql.queryOne<LeaveRequestRow>("SELECT * FROM leave_requests WHERE id = ? AND tenant_id = ?", [id, scope.tenantId]);
     if (!saved) throw new Error("Failed to read leave request");
-    return (await withCurrentApprover(db, [saved]))[0];
+    return omitTenantId((await withCurrentApprover(db, [saved]))[0] as unknown as Record<string, unknown>) as unknown as LeaveRequestRow;
   });
 }
 
@@ -582,8 +590,10 @@ export async function decideLeave(
   leaveId: string,
   decision: "approve" | "reject",
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ leave: LeaveRequestRow; cancelledOtIds: string[] }> {
-  const row = await db.first<LeaveRequestRow>("SELECT * FROM leave_requests WHERE id = ?", [leaveId]);
+  const sql = sqlFromScope(db, scope);
+  const row = await sql.queryOne<LeaveRequestRow>("SELECT * FROM leave_requests WHERE id = ? AND tenant_id = ?", [leaveId, scope.tenantId]);
   if (!row) throw new ApiError(404, "LEAVE_NOT_FOUND", "Leave request not found.");
 
   if (actor.role === "supervisor" && !hasRole(actor, "hod") && !hasRole(actor, "hr") && !canGiveHmFinalApproval(actor)) {
@@ -599,25 +609,25 @@ export async function decideLeave(
     throw new ApiError(403, "HM_APPROVAL_REQUIRED", "Only the Hotel Manager can approve or reject backdated leave.");
   }
 
-  await assertRangeNotLocked(db, row.start_date, row.end_date);
+  await assertRangeNotLocked(db, row.start_date, row.end_date, scope);
 
   const nowIso = now.toISOString();
   let cancelledOtIds: string[] = [];
 
   const prepareOtCancellation = async (): Promise<{ stmts: SqlStatement[]; ids: string[] }> => {
-    const ots = await db.all<{ id: string; work_date: string }>(
+    const ots = await sql.query<{ id: string; work_date: string }>(
       `SELECT id, work_date FROM ot_requests
-       WHERE uid = ? AND work_date >= ? AND work_date <= ?
+       WHERE tenant_id = ? AND uid = ? AND work_date >= ? AND work_date <= ?
          AND status IN ('pending_hod', 'pending_hm', 'approved', 'auto_approved')
          AND ot_clock_in_at IS NULL`,
-      [row.uid, row.start_date, row.end_date],
+      [scope.tenantId, row.uid, row.start_date, row.end_date],
     );
     const stmts: SqlStatement[] = [];
     const ids: string[] = [];
     for (const ot of ots) {
       stmts.push({
-        sql: "UPDATE ot_requests SET status = 'cancelled', version = version + 1, updated_at = ? WHERE id = ? AND ot_clock_in_at IS NULL",
-        params: [nowIso, ot.id],
+        sql: "UPDATE ot_requests SET status = 'cancelled', version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ? AND ot_clock_in_at IS NULL",
+        params: [nowIso, ot.id, scope.tenantId],
       });
       stmts.push({
         sql: `INSERT INTO notifications (id, uid, kind, title, body, ref_type, ref_id, created_at)
@@ -648,9 +658,9 @@ export async function decideLeave(
     } else {
       throw new ApiError(403, "FORBIDDEN", "Not permitted to reject leave.");
     }
-    const res = await db.run(
-      "UPDATE leave_requests SET status = 'rejected', version = version + 1, updated_at = ? WHERE id = ? AND status = ? AND version = ?",
-      [nowIso, leaveId, row.status, row.version],
+    const res = await sql.execute(
+      "UPDATE leave_requests SET status = 'rejected', version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = ? AND version = ?",
+      [nowIso, leaveId, scope.tenantId, row.status, row.version],
     );
     if (res.changes !== 1) {
       throw new ApiError(409, "CONCURRENT_MODIFICATION", "Leave request was modified by another request. Please refresh.");
@@ -663,9 +673,9 @@ export async function decideLeave(
       const fieldAt = useHrCols ? "hr_at" : "hm_at";
       const otCancel = await prepareOtCancellation();
       // M024 + M115: Optimistic lock check + atomic batch
-      const preCheck = await db.run(
-        `UPDATE leave_requests SET status = 'approved', ${fieldBy} = ?, ${fieldAt} = ?, version = version + 1, updated_at = ? WHERE id = ? AND status = 'pending_hod' AND version = ?`,
-        [actor.uid, nowIso, nowIso, leaveId, row.version],
+      const preCheck = await sql.execute(
+        `UPDATE leave_requests SET status = 'approved', ${fieldBy} = ?, ${fieldAt} = ?, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'pending_hod' AND version = ?`,
+        [actor.uid, nowIso, nowIso, leaveId, scope.tenantId, row.version],
       );
       if (preCheck.changes !== 1) {
         throw new ApiError(409, "CONCURRENT_MODIFICATION", "Leave request was modified by another request.");
@@ -678,9 +688,9 @@ export async function decideLeave(
       if (!canManageDepartment(actor, row.department)) {
         throw new ApiError(403, "FORBIDDEN_DEPT", "Cannot approve leave for another department.");
       }
-      const res = await db.run(
-        "UPDATE leave_requests SET status = 'pending_hm', hod_by = ?, hod_at = ?, version = version + 1, updated_at = ? WHERE id = ? AND status = 'pending_hod' AND version = ?",
-        [actor.uid, nowIso, nowIso, leaveId, row.version],
+      const res = await sql.execute(
+        "UPDATE leave_requests SET status = 'pending_hm', hod_by = ?, hod_at = ?, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'pending_hod' AND version = ?",
+        [actor.uid, nowIso, nowIso, leaveId, scope.tenantId, row.version],
       );
       if (res.changes !== 1) {
         throw new ApiError(409, "CONCURRENT_MODIFICATION", "Leave request was modified by another request.");
@@ -696,9 +706,9 @@ export async function decideLeave(
     const fieldBy = useHrCols ? "hr_by" : "hm_by";
     const fieldAt = useHrCols ? "hr_at" : "hm_at";
     const otCancel = await prepareOtCancellation();
-    const res = await db.run(
-      `UPDATE leave_requests SET status = 'approved', ${fieldBy} = ?, ${fieldAt} = ?, version = version + 1, updated_at = ? WHERE id = ? AND status = ? AND version = ?`,
-      [actor.uid, nowIso, nowIso, leaveId, row.status, row.version],
+    const res = await sql.execute(
+      `UPDATE leave_requests SET status = 'approved', ${fieldBy} = ?, ${fieldAt} = ?, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = ? AND version = ?`,
+      [actor.uid, nowIso, nowIso, leaveId, scope.tenantId, row.status, row.version],
     );
     if (res.changes !== 1) {
       throw new ApiError(409, "CONCURRENT_MODIFICATION", "Leave request was modified by another request.");
@@ -721,17 +731,18 @@ export async function decideLeave(
     at: nowIso,
   });
 
-  const updated = await db.first<LeaveRequestRow>("SELECT * FROM leave_requests WHERE id = ?", [leaveId]);
+  const updated = await sql.queryOne<LeaveRequestRow>("SELECT * FROM leave_requests WHERE id = ? AND tenant_id = ?", [leaveId, scope.tenantId]);
   if (!updated) throw new Error("Failed to read updated leave");
-  return { leave: updated, cancelledOtIds };
+  return { leave: omitTenantId(updated as unknown as Record<string, unknown>) as unknown as LeaveRequestRow, cancelledOtIds };
 }
 
 export function isPastApprovedLeave(row: Pick<LeaveRequestRow, "status" | "start_date">, now: Date): boolean {
   return row.status === "approved" && row.start_date <= klParts(now).date;
 }
 
-export async function cancelLeave(db: SqlDatabase, actor: SessionUser, leaveId: string, now = new Date()): Promise<LeaveRequestRow> {
-  const row = await db.first<LeaveRequestRow>("SELECT * FROM leave_requests WHERE id = ?", [leaveId]);
+export async function cancelLeave(db: SqlDatabase, actor: SessionUser, leaveId: string, now = new Date(), scope: OpsTenantScope = defaultOpsScope()): Promise<LeaveRequestRow> {
+  const sql = sqlFromScope(db, scope);
+  const row = await sql.queryOne<LeaveRequestRow>("SELECT * FROM leave_requests WHERE id = ? AND tenant_id = ?", [leaveId, scope.tenantId]);
   if (!row) throw new ApiError(404, "LEAVE_NOT_FOUND", "Leave request not found.");
   const hm = canGiveHmFinalApproval(actor);
   const allowed = row.uid === actor.uid || hm || hasRole(actor, "hr") || isAdminLike(actor) || hasRoleInDepartment(actor, "hod", row.department);
@@ -742,11 +753,11 @@ export async function cancelLeave(db: SqlDatabase, actor: SessionUser, leaveId: 
   if (isPastApprovedLeave(row, now) && (!hm || row.uid === actor.uid)) {
     throw new ApiError(403, "PAST_LEAVE_LOCKED", "Past approved leave cannot be cancelled. The HR Manager must request deletion for Hotel Manager approval.");
   }
-  await assertRangeNotLocked(db, row.start_date, row.end_date);
+  await assertRangeNotLocked(db, row.start_date, row.end_date, scope);
   const nowIso = now.toISOString();
-  const res = await db.run(
-    "UPDATE leave_requests SET status = 'cancelled', version = version + 1, updated_at = ? WHERE id = ? AND status = ? AND version = ?",
-    [nowIso, leaveId, row.status, row.version],
+  const res = await sql.execute(
+    "UPDATE leave_requests SET status = 'cancelled', version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = ? AND version = ?",
+    [nowIso, leaveId, scope.tenantId, row.status, row.version],
   );
   if (res.changes !== 1) throw new ApiError(409, "CONCURRENT_MODIFICATION", "Leave request was modified by another request.");
   await appendAuditLog(db, {
@@ -758,7 +769,7 @@ export async function cancelLeave(db: SqlDatabase, actor: SessionUser, leaveId: 
     details: { uid: row.uid, leaveType: row.leave_type, days: row.days, previousStatus: row.status },
     at: nowIso,
   });
-  const updated = await db.first<LeaveRequestRow>("SELECT * FROM leave_requests WHERE id = ?", [leaveId]);
+  const updated = await sql.queryOne<LeaveRequestRow>("SELECT * FROM leave_requests WHERE id = ? AND tenant_id = ?", [leaveId, scope.tenantId]);
   if (!updated) throw new Error("Failed to read cancelled leave");
-  return updated;
+  return omitTenantId(updated as unknown as Record<string, unknown>) as unknown as LeaveRequestRow;
 }
