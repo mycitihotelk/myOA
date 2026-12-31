@@ -48,6 +48,7 @@ runSuite("framework-contract", "node", ["--experimental-strip-types", "tests/fra
 runSuite("skyshot-integration", "node", ["--experimental-strip-types", "tests/skyshot-integration.test.mjs"], serverDir);
 runSuite("staff-requests", "node", ["--experimental-strip-types", "tests/staff-requests.test.mjs"], serverDir);
 runSuite("on-duty", "node", ["--experimental-strip-types", "tests/on-duty.test.mjs"], serverDir);
+runSuite("live-pass-regressions", "node", ["--experimental-strip-types", "tests/live-pass-regressions.test.mjs"], serverDir);
 runSuite("backend", "node", ["--experimental-strip-types", "tests/myoa-backend.test.mjs"], serverDir);
 runSuite("comments", "node", ["--experimental-strip-types", "tests/comments-1-6.test.mjs"], serverDir);
 runSuite("top-up duty", "node", ["--experimental-strip-types", "tests/topup-duty.test.mjs"], serverDir);
@@ -71,6 +72,7 @@ runSuite("room photos", "node", ["tests/room-photo-persistence.test.mjs"], repoR
 runSuite("i18n", "node", ["tests/i18n-completeness.test.mjs"], repoRoot);
 runSuite("standalone floor top-up", "node", ["tests/floor-topup-standalone.test.mjs"], repoRoot);
 runSuite("cron-worker", "npm", ["test"], path.join(root, "cron-worker"));
+runSuite("test-rig", "npm", ["run", "test-rig:test"], repoRoot);
 
 const failed = suites.filter((suite) => !suite.ok);
 console.log("\n======== SUMMARY ========");

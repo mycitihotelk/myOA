@@ -73,20 +73,36 @@ export async function openTestRigDatabase(options: {
   return { sqlite, db, dbPath: options.dbPath, staff };
 }
 
+function sqliteSidecarPaths(dbPath: string): string[] {
+  return [dbPath, dbPath + "-wal", dbPath + "-shm"];
+}
+
+function removeSqliteFiles(dbPath: string): void {
+  for (const filePath of sqliteSidecarPaths(dbPath)) {
+    if (!fs.existsSync(filePath)) {
+      console.error("test_rig.sqlite_file_absent", filePath);
+      continue;
+    }
+    fs.unlinkSync(filePath);
+  }
+}
+
 export async function resetTestRigDatabase(
   current: TestRigDatabase,
   options: { seedPassword: string; snapshotPath?: string; now?: Date },
 ): Promise<TestRigDatabase> {
-  current.sqlite.close();
-  if (fs.existsSync(current.dbPath)) fs.unlinkSync(current.dbPath);
-  const wal = current.dbPath + "-wal";
-  const shm = current.dbPath + "-shm";
-  if (fs.existsSync(wal)) fs.unlinkSync(wal);
-  if (fs.existsSync(shm)) fs.unlinkSync(shm);
-  return openTestRigDatabase({
-    dbPath: current.dbPath,
+  const nextPath = current.dbPath.endsWith(".swap") ? current.dbPath.slice(0, -5) : current.dbPath + ".swap";
+  const next = await openTestRigDatabase({
+    dbPath: nextPath,
     seedPassword: options.seedPassword,
     snapshotPath: options.snapshotPath,
     now: options.now,
   });
+  try {
+    current.sqlite.close();
+  } catch (err) {
+    console.error("test_rig.sqlite_close_failed", err instanceof Error ? err.message : String(err));
+  }
+  removeSqliteFiles(current.dbPath);
+  return next;
 }

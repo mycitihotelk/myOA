@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { startTestRig } from "./server.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -172,6 +173,121 @@ try {
     const afterState = await after.json() as { workflows: { staffRequests: unknown[]; rooms: unknown[] } };
     assert.equal(afterState.workflows.staffRequests.length, 0);
     assert.ok(afterState.workflows.rooms.length > 0);
+  });
+
+  await runTest("rig monitor escapes HTML payloads as plain text", async () => {
+    const source = fs.readFileSync(path.join(root, "test-rig", "public", "rig.js"), "utf8");
+    const elements = new Map<string, { innerHTML: string; textContent: string; addEventListener: () => void; querySelector: () => unknown; classList: { add: () => void; remove: () => void }; dataset: Record<string, string>; appendChild: () => void; remove: () => void; value: string }>();
+    const makeEl = () => ({
+      innerHTML: "",
+      textContent: "",
+      value: "",
+      dataset: {},
+      classList: { add() {}, remove() {} },
+      addEventListener() {},
+      querySelector() { return makeEl(); },
+      appendChild() {},
+      remove() {},
+    });
+    const context = {
+      document: {
+        getElementById(id: string) {
+          if (!elements.has(id)) elements.set(id, makeEl());
+          return elements.get(id);
+        },
+        querySelectorAll() { return []; },
+        createElement() { return makeEl(); },
+      },
+      fetch: () => new Promise(() => {}),
+      EventSource: class {
+        onmessage: ((event: { data: string }) => void) | null = null;
+        onerror: (() => void) | null = null;
+      },
+      confirm: () => false,
+      alert() {},
+      console,
+      Date,
+      JSON,
+      Event: class {},
+    };
+    vm.createContext(context);
+    vm.runInContext(source, context);
+    const payload = "<img src=x onerror=alert(1)>";
+    (context as unknown as { renderWorkflows: (snapshot: unknown) => void }).renderWorkflows({
+      rooms: [],
+      cleaningQueue: [],
+      clockIns: [],
+      pci: [],
+      maintenance: [{ label: payload, status: "open" }],
+      guestRequests: [],
+      staffRequests: [{ label: payload, status: "pending" }],
+    });
+    (context as unknown as { renderFeed: (items: unknown) => void }).renderFeed([
+      {
+        at: "now",
+        slotId: "1",
+        status: 201,
+        actorName: payload,
+        actorRole: "staff",
+        method: "POST",
+        endpoint: "/api/staff-requests",
+        events: [{ topic: "staff_request.created" }],
+        changes: ["Staff request added: " + payload + " (pending)"],
+      },
+    ]);
+    const workflowHtml = elements.get("workflow-view")?.innerHTML || "";
+    const feedHtml = elements.get("feed-list")?.innerHTML || "";
+    assert.equal(workflowHtml.includes("<img"), false, workflowHtml);
+    assert.equal(feedHtml.includes("<img"), false, feedHtml);
+    assert.equal(workflowHtml.includes("&lt;img src=x onerror=alert(1)&gt;"), true, workflowHtml);
+    assert.equal(feedHtml.includes("&lt;img src=x onerror=alert(1)&gt;"), true, feedHtml);
+  });
+
+  await runTest("concurrent reset does not return HTTP 500 on state or slot polls", async () => {
+    const resetPromise = fetch(base + "/rig-api/reset", { method: "POST" });
+    const polls = await Promise.all([
+      ...Array.from({ length: 12 }, () => fetch(base + "/rig-api/state")),
+      ...Array.from({ length: 8 }, () => fetch(base + "/slot/1/api/auth/me")),
+      ...Array.from({ length: 4 }, () => fetch(base + "/rig-api/staff")),
+    ]);
+    const reset = await resetPromise;
+    assert.equal(reset.status, 200, await reset.clone().text());
+    const statuses = polls.map((res) => res.status);
+    assert.equal(statuses.filter((status) => status === 500).length, 0, JSON.stringify(statuses));
+    for (const res of polls) {
+      assert.notEqual(res.status, 500);
+      assert.ok(res.status === 200 || res.status === 401, "unexpected status " + res.status);
+    }
+  });
+
+  await runTest("quick-login rejects invalid slotId values", async () => {
+    for (const slotId of ["../x", "a b; Domain=evil", "slot/1", ""]) {
+      const res = await fetch(base + "/rig-api/quick-login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ slotId, uid: "rig-hk" }),
+      });
+      assert.equal(res.status, 400, slotId + " -> " + res.status + " " + (await res.clone().text()));
+      const setCookie = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+      assert.equal(setCookie.length, 0, JSON.stringify(setCookie));
+    }
+  });
+
+  await runTest("malformed percent-encoded slot paths return 400", async () => {
+    for (const pathName of ["/slot/%/api/auth/me", "/slot/%E0%A4%A/api/auth/me"]) {
+      const res = await fetch(base + pathName);
+      assert.equal(res.status, 400, pathName + " -> " + res.status + " " + (await res.clone().text()));
+    }
+  });
+
+  await runTest("oversized test-rig request body returns 413", async () => {
+    const body = "x".repeat(2 * 1024 * 1024 + 1);
+    const res = await fetch(base + "/rig-api/quick-login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    assert.equal(res.status, 413, await res.clone().text());
   });
 } finally {
   await handle.close();

@@ -13,6 +13,7 @@ import { actionCapture, createRecordingEventBus, RigEventHub } from "./event-hub
 import { captureOpsSnapshot, diffOpsSnapshots, listActiveUsers, type OpsSnapshot } from "./ops-state.ts";
 import {
   collectSetCookies,
+  isValidSlotId,
   parseSlotPath,
   rewriteCookieHeaderForSlot,
   rewriteSetCookieForLocalHttp,
@@ -25,6 +26,7 @@ const WEB_DIST = path.join(ROOT, "web", "dist");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const DEFAULT_DB_PATH = path.join(__dirname, ".data", "test-rig.sqlite");
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 export interface ActionFeedItem {
   id: string;
@@ -59,6 +61,7 @@ interface RigRuntime {
   hub: RigEventHub;
   feed: ActionFeedItem[];
   mutationChain: Promise<void>;
+  dbChain: Promise<void>;
   resetting: boolean;
   cronSecret: string;
   ezeeToken: string;
@@ -103,12 +106,42 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown, extra
   res.end(JSON.stringify(body));
 }
 
+class PayloadTooLargeError extends Error {
+  readonly status = 413;
+  constructor() {
+    super("Request body exceeds the test-rig limit.");
+  }
+}
+
 async function readBody(req: http.IncomingMessage): Promise<Buffer> {
+  const declared = Number(req.headers["content-length"] || 0);
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    req.resume();
+    throw new PayloadTooLargeError();
+  }
   const chunks: Buffer[] = [];
+  let size = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    size += buf.length;
+    if (size > MAX_BODY_BYTES) {
+      req.destroy();
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks);
+}
+
+function enqueueDbWork<T>(runtime: RigRuntime, work: () => Promise<T>): Promise<T> {
+  const next = runtime.dbChain.then(work, work);
+  runtime.dbChain = next.then(
+    () => undefined,
+    (err) => {
+      console.error("test_rig.db_work_failed", err instanceof Error ? err.message : String(err));
+    },
+  );
+  return next;
 }
 
 function requestHeaders(req: http.IncomingMessage, slotId: string | null): Headers {
@@ -381,8 +414,12 @@ async function handleRigApi(
     }
     const slotId = String(parsed.slotId || "");
     const uid = String(parsed.uid || "");
+    if (!isValidSlotId(slotId)) {
+      sendJson(res, 400, { error: "INVALID_SLOT_ID", message: "slotId must be 1-32 letters, digits, underscores, or hyphens." });
+      return;
+    }
     const staff = runtime.store.staff.find((s) => s.uid === uid);
-    if (!slotId || !staff || !staff.mobile) {
+    if (!staff || !staff.mobile) {
       sendJson(res, 400, { error: "INVALID_QUICK_LOGIN", message: "slotId and a seeded uid with a mobile are required." });
       return;
     }
@@ -430,6 +467,7 @@ export async function startTestRig(options: {
     hub: new RigEventHub(),
     feed: [],
     mutationChain: Promise.resolve(),
+    dbChain: Promise.resolve(),
     resetting: false,
     cronSecret: crypto.randomUUID(),
     ezeeToken: crypto.randomUUID(),
@@ -460,14 +498,22 @@ export async function startTestRig(options: {
         return;
       }
       if (pathname.startsWith("/rig-api/")) {
-        await handleRigApi(runtime, req, res, pathname, bodyBuf, lanUrls, localUrl);
+        if (pathname === "/rig-api/stream") {
+          await handleRigApi(runtime, req, res, pathname, bodyBuf, lanUrls, localUrl);
+          return;
+        }
+        await enqueueDbWork(runtime, () => handleRigApi(runtime, req, res, pathname, bodyBuf, lanUrls, localUrl));
         return;
       }
 
       const slot = parseSlotPath(pathname);
+      if (slot && "malformed" in slot) {
+        sendJson(res, 400, { error: "MALFORMED_SLOT_PATH", message: "Slot path is not valid percent-encoding." });
+        return;
+      }
       if (slot) {
         if (slot.rest.startsWith("/api/") || slot.rest === "/api") {
-          await proxyOps(runtime, req, res, slot.rest, slot.slotId, bodyBuf);
+          await enqueueDbWork(runtime, () => proxyOps(runtime, req, res, slot.rest, slot.slotId, bodyBuf));
           return;
         }
         if (slot.rest === "/" || slot.rest === "/index.html") {
@@ -486,7 +532,7 @@ export async function startTestRig(options: {
       }
 
       if (pathname.startsWith("/api/") || pathname === "/api") {
-        await proxyOps(runtime, req, res, pathname, null, bodyBuf);
+        await enqueueDbWork(runtime, () => proxyOps(runtime, req, res, pathname, null, bodyBuf));
         return;
       }
 
@@ -497,6 +543,15 @@ export async function startTestRig(options: {
       }
       sendJson(res, 404, { error: "NOT_FOUND", message: "Not found" });
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        console.error("test_rig.payload_too_large", err.message);
+        if (!res.headersSent) {
+          sendJson(res, 413, { error: "PAYLOAD_TOO_LARGE", message: "Request body exceeds the 2 MB test-rig limit." });
+        } else {
+          res.end();
+        }
+        return;
+      }
       console.error("test_rig.request_failed", err instanceof Error ? err.message : String(err));
       if (!res.headersSent) {
         sendJson(res, 500, { error: "SERVER_ERROR", message: err instanceof Error ? err.message : "error" });
@@ -523,20 +578,33 @@ export async function startTestRig(options: {
     lanUrls,
     dbPath,
     reset: async () => {
-      runtime.store = await resetTestRigDatabase(runtime.store, { seedPassword, snapshotPath });
-      runtime.feed = [];
+      await enqueueDbWork(runtime, async () => {
+        runtime.store = await resetTestRigDatabase(runtime.store, { seedPassword, snapshotPath });
+        runtime.feed = [];
+      });
     },
     close: () =>
       new Promise<void>((resolve, reject) => {
         runtime.hub.close();
         server.close((err) => {
-          try {
-            runtime.store.sqlite.close();
-          } catch (closeErr) {
-            console.error("test_rig.sqlite_close_failed", closeErr instanceof Error ? closeErr.message : String(closeErr));
-          }
-          if (err) reject(err);
-          else resolve();
+          runtime.dbChain.then(() => {
+            try {
+              runtime.store.sqlite.close();
+            } catch (closeErr) {
+              console.error("test_rig.sqlite_close_failed", closeErr instanceof Error ? closeErr.message : String(closeErr));
+            }
+            if (err) reject(err);
+            else resolve();
+          }, (chainErr) => {
+            console.error("test_rig.close_wait_failed", chainErr instanceof Error ? chainErr.message : String(chainErr));
+            try {
+              runtime.store.sqlite.close();
+            } catch (closeErr) {
+              console.error("test_rig.sqlite_close_failed", closeErr instanceof Error ? closeErr.message : String(closeErr));
+            }
+            if (err) reject(err);
+            else resolve();
+          });
         });
       }),
   };

@@ -12,10 +12,6 @@ const VALID_INSPECTION = new Set(["pending", "inspected", "redo"]);
 const VALID_BLOCK = new Set(["none", "dnd", "refused", "ooo", "oos"]);
 const VALID_MAINTENANCE = new Set(["ok", "open_fault", "blocked"]);
 
-// ============================================================================
-// 135 Rooms & Housekeeping / Guest Requests / Maintenance Tickets
-// ============================================================================
-
 export async function listRooms(db: SqlDatabase, floor?: number, scope: OpsTenantScope = defaultOpsScope()) {
   const sql = sqlFromScope(db, scope);
   const query = `SELECT r.*,
@@ -93,8 +89,6 @@ export async function listHousekeepingShiftStaff(
   const shifts = await db.all<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ?", [scope.tenantId]);
   const shiftByCode = new Map(shifts.map((s) => [s.code, s]));
 
-  // Today's effective day = weekly pattern + default shift, with published roster overrides and
-  // national holidays applied (same resolver as the staff calendar). Only working days are on shift.
   const staff: Array<{
     uid: string;
     name: string;
@@ -276,10 +270,13 @@ export async function assignOrUpdateRoomTask(
     if (!isDispatcher && persistedClaimedBy && persistedClaimedBy !== actor.uid) {
       throw new ApiError(403, "FORBIDDEN_ASSIGNEE", "Cannot complete a room assigned to another attendant.");
     }
+    if (String(task!.status) !== "in_progress" || !task!.started_at) {
+      throw new ApiError(409, "TASK_NOT_STARTED", "This room has not been started, so it cannot be completed.");
+    }
     const completed = await sql.execute(
       `UPDATE housekeeping_tasks
        SET status = 'completed', completed_at = ?, version = version + 1, updated_at = ?
-       WHERE id = ? AND tenant_id = ?`,
+       WHERE id = ? AND tenant_id = ? AND status = 'in_progress' AND started_at IS NOT NULL`,
       [nowIso, nowIso, taskId, scope.tenantId],
     );
     if (completed.changes !== 1) throw new ApiError(409, "CONCURRENT_MODIFICATION", "Housekeeping task was modified concurrently. Please refresh.");
@@ -544,10 +541,6 @@ export async function claimHousekeepingTask(
   return omitTenantId(saved);
 }
 
-// ============================================================================
-// Maintenance Inventory (READ-ONLY for everyone; ONLY Maintenance Manager in Admin mode)
-// ============================================================================
-
 export async function listMaintenanceInventory(db: SqlDatabase, scope: OpsTenantScope = defaultOpsScope()) {
   const rows = await sqlFromScope(db, scope).query<Record<string, unknown>>(
     "SELECT * FROM maintenance_inventory WHERE tenant_id = ? ORDER BY category ASC, name ASC",
@@ -710,10 +703,6 @@ export async function createPurchaseRequest(
   return omitTenantId(saved);
 }
 
-// ============================================================================
-// Linen Vendor Management (HK / HM / Admin / Superuser; per-SKU reconciliation)
-// ============================================================================
-
 function validateLinenItems(items: Record<string, number>, requirePositiveTotal: boolean): number {
   if (!items || typeof items !== "object" || Array.isArray(items)) {
     throw new ApiError(400, "INVALID_LINEN_ITEMS", "Linen items map is required.");
@@ -808,7 +797,6 @@ export async function recordLinenVendorReturn(
     mergedReturned[sku] = (mergedReturned[sku] ?? 0) + Number(qty);
   }
 
-  // Per-SKU reconciliation: only mark 'returned' when every SKU matches exactly
   let hasOverOrUnexpectedSku = false;
   let allSentMatched = true;
   const allSkus = new Set([...Object.keys(sentItems), ...Object.keys(mergedReturned)]);
@@ -863,10 +851,6 @@ export async function recordLinenVendorReturn(
   if (!saved) throw new Error("Failed to read updated linen_vendor_batches row");
   return omitTenantId(saved);
 }
-
-// ============================================================================
-// Lost & Found (Masked IDs on list views; Q3=A full ID on FO HOD / HM / Admin / Superuser detail)
-// ============================================================================
 
 export async function listLostAndFoundMasked(db: SqlDatabase, scope: OpsTenantScope = defaultOpsScope()) {
   const rows = await sqlFromScope(db, scope).query<Record<string, unknown>>(
@@ -969,10 +953,6 @@ export async function claimLostAndFoundItem(
   return getLostAndFoundDetail(db, actor, id, scope);
 }
 
-// ============================================================================
-// Attachments (MC Proof Upload & Authorized Download)
-// ============================================================================
-
 export async function uploadAttachment(
   db: SqlDatabase,
   actor: SessionUser,
@@ -1011,7 +991,6 @@ export async function uploadAttachment(
   return { key, uid: actor.uid, kind, filename, contentType, sizeBytes, createdAt: nowIso };
 }
 
-
 export async function getAttachment(db: SqlDatabase, actor: SessionUser, key: string) {
   const att = await db.first<{
     key: string;
@@ -1035,10 +1014,6 @@ export async function getAttachment(db: SqlDatabase, actor: SessionUser, key: st
   }
   return att;
 }
-
-// ============================================================================
-// Daily Owner KPI Dashboard
-// ============================================================================
 
 export async function getDailyOwnerKpiDashboard(db: SqlDatabase, date?: string, scope: OpsTenantScope = defaultOpsScope()) {
   const targetDate = date ?? klParts().date;
@@ -1077,7 +1052,7 @@ export async function getDailyOwnerKpiDashboard(db: SqlDatabase, date?: string, 
     ]);
 
   const totalRooms = roomsAgg.length;
-  // M263: Include due_out guests who are still in house
+
   const occupiedRooms = roomsAgg.filter((r) => r.occupancy_status === "occupied" || r.occupancy_status === "stayover" || r.occupancy_status === "due_out").length;
   const dirtyRooms = roomsAgg.filter((r) => r.cleanliness_status === "dirty").length;
   const oooRooms = roomsAgg.filter((r) => r.block_status === "ooo" || r.block_status === "oos").length;

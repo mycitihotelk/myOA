@@ -239,6 +239,20 @@ export async function listStaffRequests(
   return out;
 }
 
+function requireBoundedText(value: unknown, field: string, maxLen: number, code: string): string {
+  if (typeof value !== "string") {
+    throw new ApiError(400, code, field + " must be a string.");
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new ApiError(400, code, field + " is required.");
+  }
+  if (trimmed.length > maxLen) {
+    throw new ApiError(400, code, field + " must be at most " + maxLen + " characters.");
+  }
+  return trimmed;
+}
+
 export async function createStaffRequest(
   sql: SqlAdapter,
   ctx: RequestContext,
@@ -247,10 +261,8 @@ export async function createStaffRequest(
   input: { roomOrArea?: unknown; room_or_area?: unknown; details?: unknown; urgent?: unknown },
   now = new Date(),
 ): Promise<StaffRequestView> {
-  const roomOrArea = String(input.room_or_area ?? input.roomOrArea ?? "").trim();
-  const details = String(input.details ?? "").trim();
-  if (!roomOrArea) throw new ApiError(400, "INVALID_ROOM_OR_AREA", "room_or_area is required.");
-  if (!details) throw new ApiError(400, "INVALID_DETAILS", "details is required.");
+  const roomOrArea = requireBoundedText(input.room_or_area ?? input.roomOrArea, "room_or_area", 200, "INVALID_ROOM_OR_AREA");
+  const details = requireBoundedText(input.details, "details", 4000, "INVALID_DETAILS");
   if (typeof input.urgent !== "boolean") throw new ApiError(400, "INVALID_URGENT", "urgent must be a boolean.");
 
   const requester = await sql.queryOne<UserRecord>("SELECT * FROM users WHERE uid = ?", [actor.uid]);
@@ -315,10 +327,10 @@ export async function decideStaffRequest(
   if (decision !== "approved" && decision !== "rejected") {
     throw new ApiError(400, "INVALID_DECISION", "decision must be 'approved' or 'rejected'.");
   }
-  const comment = String(input.comment ?? "").trim();
-  if (!comment) {
+  if (typeof input.comment !== "string") {
     throw new ApiError(400, "COMMENT_REQUIRED", "A comment is required to approve or reject a staff request.");
   }
+  const comment = requireBoundedText(input.comment, "comment", 4000, "INVALID_COMMENT");
 
   const row = await sql.queryOne<StaffRequestRow>(
     "SELECT * FROM staff_requests WHERE id = ? AND tenant_id = ?",

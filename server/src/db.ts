@@ -5,7 +5,6 @@ export interface SqlDatabase {
   first<T = SqlRow>(sql: string, params?: unknown[]): Promise<T | null>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
   exec(sql: string): Promise<void>;
-  /** Runs every statement atomically: all succeed or none are applied. */
   batch(statements: SqlStatement[]): Promise<void>;
 }
 
@@ -60,9 +59,16 @@ export function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
-/** Asia/Kuala_Lumpur is UTC+8 all year. */
 export function klParts(now = new Date()): { date: string; time: string; iso: string; hour: number; minute: number; mmdd: string } {
-  const kl = new Date(now.getTime() + 8 * 3600 * 1000);
+  const ms = now.getTime();
+  const shifted = ms + 8 * 3600 * 1000;
+  if (!Number.isFinite(ms) || !Number.isFinite(shifted) || Math.abs(ms) > 8.64e15 || Math.abs(shifted) > 8.64e15) {
+    throw new RangeError("Invalid time value");
+  }
+  const kl = new Date(shifted);
+  if (!Number.isFinite(kl.getTime())) {
+    throw new RangeError("Invalid time value");
+  }
   const year = kl.getUTCFullYear();
   const month = kl.getUTCMonth() + 1;
   const day = kl.getUTCDate();
@@ -80,7 +86,6 @@ export function addDays(isoDate: string, deltaDays: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-/** Convert an MYT local date + HH:MM into a UTC Date. */
 export function klDateTimeToUtc(date: string, hhmm: string): Date {
   const [hStr, mStr] = hhmm.split(":");
   const h = Number(hStr);
@@ -89,7 +94,6 @@ export function klDateTimeToUtc(date: string, hhmm: string): Date {
   return new Date(base + (h * 60 + m - 8 * 60) * 60 * 1000);
 }
 
-/** Mask an ID/passport number for list views, keeping only the last 4 characters. */
 export function maskIdLast4(raw: string | null | undefined): string {
   if (!raw) return "";
   const cleaned = raw.trim();
