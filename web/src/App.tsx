@@ -117,6 +117,7 @@ import {
 import { ReportsHubScreen, AuditLogScreen } from "./screens/ReportsAndAuditScreens";
 import { FullInventoryScreen } from "./screens/IntegratedScreens";
 import { MyHolidaysScreen, AnnouncementsAndBirthdaysScreen } from "./screens/V33ParityScreens";
+import { SHOW_PUBLIC_HOLIDAYS_UI } from "./uiFlags";
 import { tr, tx, setUiLang } from "./i18nV33";
 import { applyLiveWorkflow, mapLiveRooms, NIGHT_CHECKLIST_DEFAULT, DEFAULT_PUBLIC_DUTIES, type EzeeSnapshot } from "./liveAdapter";
 import { isActivePci, mapBlockRequest, mapPciList } from "./roomRequests";
@@ -1337,14 +1338,18 @@ export function App(){
       tone: "blue",
       onOpen: () => openAttendanceTab("myperf"),
     },
-    {
-      id: "holidays",
-      screen: "holidays",
-      title: "Malaysia National Holidays",
-      desc: "Read-only national holiday list",
-      icon: "calendar",
-      tone: "green",
-    },
+    ...(SHOW_PUBLIC_HOLIDAYS_UI
+      ? [
+          {
+            id: "holidays",
+            screen: "holidays" as ScreenId,
+            title: "Malaysia National Holidays",
+            desc: "Read-only national holiday list",
+            icon: "calendar" as const,
+            tone: "green" as const,
+          },
+        ]
+      : []),
     ...(canSeeOnDuty
       ? [
           {
@@ -2097,7 +2102,9 @@ export function App(){
       ? { ...SCREEN_META.leave, sub: leaveHeaderSubtitle(sa, meId) }
     : screen === "floor_topup"
       ? { title: "Floor Linen Store Top-Up", sub: "Assigned linen store top-up" }
-      : (SCREEN_META[screen] || { title: "MyCiti Staff App", sub: "" });
+      : screen === "holidays" && !SHOW_PUBLIC_HOLIDAYS_UI
+        ? { title: "MyCiti Staff App", sub: "" }
+        : (SCREEN_META[screen] || { title: "MyCiti Staff App", sub: "" });
 
   const announcementFullScope = isHm || isAdminRole || isHrRole;
   const unreadAnnouncements = sa.announcements.filter((a) => (!a.dept || a.dept === "All" || a.dept === staff.dept || announcementFullScope) && !a.ackBy.includes(meId)).length;
@@ -2452,9 +2459,13 @@ export function App(){
           )}
 
           {/* SUB-SCREENS */}
-          {screen === "holidays" && (
+          {screen === "holidays" && SHOW_PUBLIC_HOLIDAYS_UI && (
             <MyHolidaysScreen sa={sa} setSa={setSa} staff={staff} onToast={pushToast} />
           )}
+          {screen === "holidays" && !SHOW_PUBLIC_HOLIDAYS_UI && (() => {
+            console.info("Holidays screen hidden: SHOW_PUBLIC_HOLIDAYS_UI is false");
+            return <div data-testid="public-holidays-ui-hidden" hidden />;
+          })()}
           {screen === "announcements" && (
             <AnnouncementsAndBirthdaysScreen sa={sa} setSa={setSa} staff={staff} onToast={pushToast} />
           )}

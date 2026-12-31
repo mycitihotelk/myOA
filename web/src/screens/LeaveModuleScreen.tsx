@@ -28,6 +28,7 @@ import {
 } from "../staffData";
 import { tr, tx } from "../i18nV33";
 import { countLeaveDays } from "../leaveDays";
+import { SHOW_PUBLIC_HOLIDAYS_UI } from "../uiFlags";
 import { DEFAULT_SALARY_CUTOFF, isPayrollTaggedLeaveType, payrollMonthForLeave } from "../payrollCutoff";
 import { PhotoCaptureButton } from "../components/PhotoCaptureButton";
 import { dataUrlToBase64, type CapturedPhoto } from "../photoCapture";
@@ -957,7 +958,7 @@ export function LeaveModuleScreen({ sa, setSa, state, setState, staff, onToast, 
 )}
 
             <div className="small" data-testid="leave-days-preview" style={{ marginTop: 8 }}>
-              {tr(sa.lang, "Working days")}: <strong>{days}</strong>. {tr(sa.lang, "Sundays and public holidays are excluded.")}
+              {tr(sa.lang, "Working days")}: <strong>{days}</strong>.{SHOW_PUBLIC_HOLIDAYS_UI ? " " + tr(sa.lang, "Sundays and public holidays are excluded.") : ""}
             </div>
             <div className="box soft" style={{ marginTop: 10, marginBottom: 0 }}>
               <div className="small">
@@ -1219,7 +1220,7 @@ export function LeaveModuleScreen({ sa, setSa, state, setState, staff, onToast, 
           <div className="tbl-wrap">
             <table className="tbl">
               <thead>
-                <tr><th>{tx("Staff")}</th><th>{tx("Dept")}</th><th>{tx("AL")}</th><th>{tx("MC")}</th><th>{tx("HL")}</th><th>{tx("CL")}</th><th>{tx("ML (98d)")}</th><th>{tx("PL (7d)")}</th><th>{tx("MRL (3d)")}</th><th>{tx("Repl (PH)")}</th><th>{tx("Unpaid")}</th></tr>
+                <tr><th>{tx("Staff")}</th><th>{tx("Dept")}</th><th>{tx("AL")}</th><th>{tx("MC")}</th><th>{tx("HL")}</th><th>{tx("CL")}</th><th>{tx("ML (98d)")}</th><th>{tx("PL (7d)")}</th><th>{tx("MRL (3d)")}</th><th>{tx(SHOW_PUBLIC_HOLIDAYS_UI ? "Repl (PH)" : "Repl")}</th><th>{tx("Unpaid")}</th></tr>
               </thead>
               <tbody>
                 {sa.entitlements.map((e) => (

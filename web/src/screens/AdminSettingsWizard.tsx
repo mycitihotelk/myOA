@@ -36,6 +36,7 @@ import { apiGetSettings, apiUpdateSetting, apiCreateMaintenanceInventory, apiUpd
 import { buildStaffInviteMessage, buildWhatsAppInviteUrl, normalizeWhatsAppPhone, pageOrigin, staffSetupUrl } from "../whatsappInvite";
 import { cutoffPeriod, DEFAULT_OT_CUTOFF, DEFAULT_SALARY_CUTOFF, parseCutoffDays, type CutoffDays } from "../payrollCutoff";
 import { tr } from "../i18nV33";
+import { SHOW_PUBLIC_HOLIDAYS_UI } from "../uiFlags";
 
 function SalaryOtCutoffPanel({ sa, setSa, onToast }: { sa: StaffAppState; setSa: React.Dispatch<React.SetStateAction<StaffAppState>>; onToast: (m: string) => void }) {
   const [salary, setSalary] = useState<CutoffDays>({ ...(sa.salaryCutoff || DEFAULT_SALARY_CUTOFF) });
@@ -2113,6 +2114,10 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
     }
 
     if (openSec === "holidays") {
+      if (!SHOW_PUBLIC_HOLIDAYS_UI) {
+        console.info("Admin public holidays wizard skipped: SHOW_PUBLIC_HOLIDAYS_UI is false");
+        return null;
+      }
       return (
         <div data-testid="admin-public-holidays-section">
           <HolidayAdminPanel sa={sa} setSa={setSa} staff={staff} onToast={onToast} />
@@ -2450,7 +2455,7 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
             <table className="tbl">
               <thead><tr><th>{tx("Target D1 Table")}</th><th>{tx("Source")}</th><th>{tx("Mapped Columns")}</th></tr></thead>
               <tbody>
-                {DB_SCHEMA_MAP.map((m) => (
+                {DB_SCHEMA_MAP.filter((m) => SHOW_PUBLIC_HOLIDAYS_UI || m.table !== "public_holidays").map((m) => (
                   <tr key={m.table}>
                     <td><code>{m.table}</code></td>
                     <td><span className="pill p-blue">{m.source}</span></td>
@@ -2465,7 +2470,7 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
 
       {!openSec ? (
         <div className="tile-grid-clean">
-          {(isMaintManager ? SECTIONS.filter((x) => x.id === "maint_inventory") : SECTIONS).map((s) => (
+          {(isMaintManager ? SECTIONS.filter((x) => x.id === "maint_inventory") : SECTIONS.filter((x) => SHOW_PUBLIC_HOLIDAYS_UI || x.id !== "holidays")).map((s) => (
             <div key={s.id} className="box" data-testid={"admin-settings-tile-" + s.id} style={{ marginBottom: 0, display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 8 }}>
               <div>
                 <strong>{s.title}</strong>

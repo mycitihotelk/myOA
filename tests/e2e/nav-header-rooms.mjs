@@ -39,6 +39,7 @@ export async function run(h) {
     allNetErrors,
     harvest,
   } = h;
+  const SHOW_PUBLIC_HOLIDAYS_UI = /export const SHOW_PUBLIC_HOLIDAYS_UI = true/.test(fs.readFileSync(path.join(WEB_SRC, "uiFlags.ts"), "utf8"));
 
 
 
@@ -246,7 +247,7 @@ try {
   await switchRole(pP, "Farah");
   await pP.locator("button[aria-label='MyCiti Hotel KL Home']").click(); await pP.waitForTimeout(120);
   const personal = await bodyText(pP);
-  const personalOk = personal.includes("Shift & Roster") && personal.includes("Overtime") && personal.includes("Leave Application and Status") && personal.includes("My Performance") && personal.includes("Malaysia National Holidays") && personal.includes("Announcements & Birthdays") && !personal.includes("Rooms & Cleaning") && !personal.includes("Extra Beds");
+  const personalOk = personal.includes("Shift & Roster") && personal.includes("Overtime") && personal.includes("Leave Application and Status") && personal.includes("My Performance") && (SHOW_PUBLIC_HOLIDAYS_UI ? personal.includes("Malaysia National Holidays") : !personal.includes("Malaysia National Holidays")) && personal.includes("Announcements & Birthdays") && !personal.includes("Rooms & Cleaning") && !personal.includes("Extra Beds");
 
   await pP.locator(".bottom-nav button").filter({ hasText: "Housekeeping" }).click(); await pP.waitForTimeout(150);
   const hk = await bodyText(pP);

@@ -39,6 +39,7 @@ export async function run(h) {
     allNetErrors,
     harvest,
   } = h;
+  const SHOW_PUBLIC_HOLIDAYS_UI = /export const SHOW_PUBLIC_HOLIDAYS_UI = true/.test(fs.readFileSync(path.join(WEB_SRC, "uiFlags.ts"), "utf8"));
 
 
 
@@ -96,18 +97,27 @@ try {
   await switchRole(pR, "Siti");
   await goHome(pR);
   const sitiHome = await bodyText(pR);
-  await clickTile(pR, "Malaysia National Holidays");
-  const sitiHol = await pR.locator("[data-national-holidays]").innerText();
-  const sitiEdits = await pR.locator("[data-national-holidays] input, [data-national-holidays] button, [data-national-holidays] select").count();
   await switchRole(pR, "Amir");
   await goHome(pR);
   const amirHome = await bodyText(pR);
-  await clickTile(pR, "Malaysia National Holidays");
-  const amirHol = await pR.locator("[data-national-holidays]").innerText();
-  const sameList = sitiHol.replace(/\s+/g, " ").trim() === amirHol.replace(/\s+/g, " ").trim();
-  const cleanHol = !/Assigned Calendar|Personal Moved Holidays|Moved/.test(sitiHol + amirHol);
-  const renamed = sitiHome.includes("Malaysia National Holidays") && amirHome.includes("Malaysia National Holidays") && !sitiHome.includes("My Holidays");
-  record("Header Shift OT Holidays (Sec R)", "POS", "R4: Malaysia National Holidays is the same static read-only Admin list for Siti and Amir, with no moved or personal holidays", sameList && cleanHol && renamed && sitiEdits === 0 && sitiHol.includes("Christmas Day"), "same=" + sameList + " clean=" + cleanHol + " renamed=" + renamed + " edits=" + sitiEdits);
+  if (!SHOW_PUBLIC_HOLIDAYS_UI) {
+    const hidden = !sitiHome.includes("Malaysia National Holidays") && !amirHome.includes("Malaysia National Holidays") && (await pR.locator("[data-national-holidays]").count()) === 0;
+    record("Header Shift OT Holidays (Sec R)", "POS", "R4: Malaysia National Holidays UI is hidden for Siti and Amir", hidden, "siti=" + sitiHome.includes("Malaysia National Holidays") + " amir=" + amirHome.includes("Malaysia National Holidays"));
+  } else {
+    await switchRole(pR, "Siti");
+    await goHome(pR);
+    await clickTile(pR, "Malaysia National Holidays");
+    const sitiHol = await pR.locator("[data-national-holidays]").innerText();
+    const sitiEdits = await pR.locator("[data-national-holidays] input, [data-national-holidays] button, [data-national-holidays] select").count();
+    await switchRole(pR, "Amir");
+    await goHome(pR);
+    await clickTile(pR, "Malaysia National Holidays");
+    const amirHol = await pR.locator("[data-national-holidays]").innerText();
+    const sameList = sitiHol.replace(/\s+/g, " ").trim() === amirHol.replace(/\s+/g, " ").trim();
+    const cleanHol = !/Assigned Calendar|Personal Moved Holidays|Moved/.test(sitiHol + amirHol);
+    const renamed = sitiHome.includes("Malaysia National Holidays") && amirHome.includes("Malaysia National Holidays") && !sitiHome.includes("My Holidays");
+    record("Header Shift OT Holidays (Sec R)", "POS", "R4: Malaysia National Holidays is the same static read-only Admin list for Siti and Amir, with no moved or personal holidays", sameList && cleanHol && renamed && sitiEdits === 0 && sitiHol.includes("Christmas Day"), "same=" + sameList + " clean=" + cleanHol + " renamed=" + renamed + " edits=" + sitiEdits);
+  }
 
   const overflowsR = [];
   for (const [name, vp] of [["360", { width: 360, height: 800 }], ["390", { width: 390, height: 844 }], ["1280", { width: 1280, height: 800 }]]) {
@@ -121,8 +131,10 @@ try {
     await clickTile(pR, "Overtime");
     await checkOverflow(pR, "R-ot-" + name, overflowsR);
     await goHome(pR);
-    await clickTile(pR, "Malaysia National Holidays");
-    await checkOverflow(pR, "R-holidays-" + name, overflowsR);
+    if (SHOW_PUBLIC_HOLIDAYS_UI) {
+      await clickTile(pR, "Malaysia National Holidays");
+      await checkOverflow(pR, "R-holidays-" + name, overflowsR);
+    }
     const ov = await pR.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: window.innerWidth }));
     record("Header Shift OT Holidays (Sec R)", "NEG", "R5: Zero horizontal overflow at " + name, ov.sw <= ov.iw + 1 && overflowsR.length === 0, "sw=" + ov.sw + "/" + ov.iw + " ov=" + overflowsR.length);
   }
@@ -223,13 +235,19 @@ try {
 
   await switchRole(pS, "Irfan");
   await clickTile(pS, "Admin Settings");
-  const holCardS = pS.locator("[data-testid='admin-settings-tile-holidays']").first();
-  await holCardS.locator("button", { hasText: "Open Wizard" }).click();
-  await pS.waitForTimeout(200);
-  const adminTxtS = await bodyText(pS);
-  const noMoveUi = !adminTxtS.includes("Move a staff holiday for overtime") && (await pS.locator("button", { hasText: "Save Moved Holiday" }).count()) === 0 && adminTxtS.includes("Malaysia National Holidays");
-  await pS.locator("button", { hasText: "Close Wizard" }).click();
-  await pS.waitForTimeout(150);
+  let noMoveUi = false;
+  if (!SHOW_PUBLIC_HOLIDAYS_UI) {
+    const adminHomeS = await bodyText(pS);
+    noMoveUi = (await pS.locator("[data-testid='admin-settings-tile-holidays']").count()) === 0 && !adminHomeS.includes("Malaysia National Holidays") && !adminHomeS.includes("4. Public Holidays");
+  } else {
+    const holCardS = pS.locator("[data-testid='admin-settings-tile-holidays']").first();
+    await holCardS.locator("button", { hasText: "Open Wizard" }).click();
+    await pS.waitForTimeout(200);
+    const adminTxtS = await bodyText(pS);
+    noMoveUi = !adminTxtS.includes("Move a staff holiday for overtime") && (await pS.locator("button", { hasText: "Save Moved Holiday" }).count()) === 0 && adminTxtS.includes("Malaysia National Holidays");
+    await pS.locator("button", { hasText: "Close Wizard" }).click();
+    await pS.waitForTimeout(150);
+  }
   await switchRole(pS, "Amir");
   await clickTile(pS, "Overtime");
   const submitAmirOtS = async (date, reason) => {
@@ -245,8 +263,8 @@ try {
   };
   const xmasCardS = await submitAmirOtS("2026-12-25", "S3 christmas auto rate");
   const otherCardS = await submitAmirOtS("2026-12-29", "S3 other date auto rate");
-  const xmasRate = /Public Holiday/.test(xmasCardS) && /3\.0x/.test(xmasCardS) ? "P" : "?";
-  const otherRate = /Public Holiday/.test(otherCardS) ? "P" : "auto";
+  const xmasRate = (SHOW_PUBLIC_HOLIDAYS_UI ? /Public Holiday/.test(xmasCardS) : true) && /3\.0x/.test(xmasCardS) ? "P" : "?";
+  const otherRate = (SHOW_PUBLIC_HOLIDAYS_UI ? /Public Holiday/.test(otherCardS) : /3\.0x/.test(otherCardS)) ? "P" : "auto";
   record("All Roles Test UI (Sec S)", "POS", "S3: Admin Settings has no move-holiday control, and OT public-holiday detection uses the static Malaysia National Holidays list", noMoveUi && xmasRate === "P" && otherRate !== "P", "noMove=" + noMoveUi + " xmas=" + xmasRate + " other=" + otherRate);
 
   const ovS = [];

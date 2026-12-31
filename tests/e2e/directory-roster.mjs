@@ -39,6 +39,7 @@ export async function run(h) {
     allNetErrors,
     harvest,
   } = h;
+  const SHOW_PUBLIC_HOLIDAYS_UI = /export const SHOW_PUBLIC_HOLIDAYS_UI = true/.test(fs.readFileSync(path.join(WEB_SRC, "uiFlags.ts"), "utf8"));
 
 
 // ==================== SECTION AE: STAFF DIRECTORY DEACTIVATE / REACTIVATE & PERMANENT DELETE ====================
@@ -526,6 +527,13 @@ export async function run(h) {
     const e = await afEnv("hk_staff");
     const pg = e.page;
     try {
+      if (!SHOW_PUBLIC_HOLIDAYS_UI) {
+        const openedHidden = await openTileAF(pg, "Malaysia National Holidays");
+        const homeTxt = await pg.locator("body").innerText();
+        record(SEC_AF, "POS", "AF8: Malaysia National Holidays UI is hidden and live holiday data stays off the staff screen",
+          !openedHidden && !homeTxt.includes("Malaysia National Holidays") && (await pg.locator("[data-national-holidays='1']").count()) === 0,
+          "opened=" + openedHidden + " homeHasTile=" + homeTxt.includes("Malaysia National Holidays"));
+      } else {
       const opened = await openTileAF(pg, "Malaysia National Holidays");
       await e.ov("holidays");
       const box = pg.locator("[data-national-holidays='1']");
@@ -547,6 +555,7 @@ export async function run(h) {
       record(SEC_AF, "POS", "AF8: Malaysia National Holidays screen shows live myoa-db holidays with 0 hardcoded dummy dates",
         opened && hasReal && !dummy && count === holidaysAF.length,
         "opened=" + opened + " real=" + hasReal + " dummy=" + dummy + " count=" + count + " expected=" + holidaysAF.length + " txt=" + JSON.stringify(txt.slice(0, 200)));
+      }
     } catch (err) { record(SEC_AF, "ERR", "Uncaught AF8", false, err.message.slice(0, 260)); }
     harvestAF(e); await e.ctx.close();
   }

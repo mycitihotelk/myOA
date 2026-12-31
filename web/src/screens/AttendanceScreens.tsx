@@ -43,6 +43,7 @@ import { CLOCK_LEAD_MS, addIsoDays, fmtClock, fmtKlHhmm, fmtKlMs, otShiftConflic
 import { hkEndShiftVisible, isHkAttendantRole } from "../hkShiftWindow";
 import { MyPerformanceCard } from "./ReportsAndAuditScreens";
 import { tr, tx } from "../i18nV33";
+import { SHOW_PUBLIC_HOLIDAYS_UI, calendarCodeDisplay, publicHolidayDayLabel, publicHolidayGroupLabel } from "../uiFlags";
 
 interface P {
   sa: StaffAppState;
@@ -333,7 +334,7 @@ export async function executeShiftPunch(opts: {
               " at " +
               t +
               (me.anywhere ? " (Admin Anywhere Exemption)" : " (Hotel GPS " + gpsLabel + (gpsDistanceM != null ? " · GPS verified" : " · GPS pending") + ")") +
-              (dir === "in" && todayPh ? " · PH " + todayPh.name + " accrued +1 Replacement Leave" : "") +
+              (dir === "in" && todayPh && SHOW_PUBLIC_HOLIDAYS_UI ? " · PH " + todayPh.name + " accrued +1 Replacement Leave" : "") +
               (earlyOutReason ? " · Early clock-out for HOD review: " + earlyOutReason : ""),
             by: displayName(staff),
             dept: staff.dept,
@@ -897,11 +898,11 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
     }
     // Check OT Group eligibility (ph-rest / rest-only)
     if (myOtGroup === "rest-only" && appDayType !== "R") {
-      onToast("Blocked: Your OT Group is Rest Day Only — cannot apply for " + OT_DAY_RATES[appDayType].label + " OT.");
+      onToast("Blocked: Your OT Group is Rest Day Only — cannot apply for " + publicHolidayDayLabel(OT_DAY_RATES[appDayType].label, OT_DAY_RATES[appDayType].badge) + " OT.");
       return;
     }
     if (myOtGroup === "ph-rest" && appDayType !== "P" && appDayType !== "R") {
-      onToast("Blocked: Your OT Group is PH & Rest Day — cannot apply for " + OT_DAY_RATES[appDayType].label + " OT.");
+      onToast("Blocked: Your OT Group is " + publicHolidayGroupLabel("PH & Rest Day") + " — cannot apply for " + publicHolidayDayLabel(OT_DAY_RATES[appDayType].label, OT_DAY_RATES[appDayType].badge) + " OT.");
       return;
     }
     // Check full-day Approved Leave / Emergency Leave clash
@@ -1004,7 +1005,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
           by: staff.shortLabel,
           module: "OT",
           action: "Staff OT Applied (" + otTypeShortLabel(appType) + ")",
-          detail: shownStaffName(req.name, req.staffId) + " · " + req.date + " " + req.start + "–" + req.end + " (" + req.hours + "h · " + appRate.label + " " + appRate.badge + ")" + (req.replacesName ? " replacing " + req.replacesName : "") + " · " + nextApproverLabel,
+          detail: shownStaffName(req.name, req.staffId) + " · " + req.date + " " + req.start + "–" + req.end + " (" + req.hours + "h · " + publicHolidayDayLabel(appRate.label, appRate.badge) + " " + appRate.badge + ")" + (req.replacesName ? " replacing " + req.replacesName : "") + " · " + nextApproverLabel,
         },
         ...p.auditLogs,
       ],
@@ -1514,7 +1515,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
         <span className="pill p-blue">{otTypeShortLabel(o.otType)}</span>
         {o.start && o.end && o.end < o.start && <span className="pill p-purple">{tx("Overnight")}</span>}
         <span className={"pill " + (o.dayType === "P" ? "p-purple" : o.dayType === "R" ? "p-amber" : "p-grey")}>
-          {tx(dRate.label)} · {o.rateMultiplier ? o.rateMultiplier.toFixed(1) + "x" : dRate.badge}
+          {tx(publicHolidayDayLabel(dRate.label, dRate.badge))} · {o.rateMultiplier ? o.rateMultiplier.toFixed(1) + "x" : dRate.badge}
         </span>
         {o.replacesName && <span className="pill p-red">{tx("Replacing:")} {o.replacesName}</span>}
         <span className="pill p-grey">{o.source}</span>
@@ -1611,14 +1612,14 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
             <div className="box soft" style={{ marginTop: 10, marginBottom: 8 }}>
               <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
                 <span className="small">
-                  <strong>{tx("Claimed Duration:")}</strong> <span data-testid="ot-duration">{appHours > 0 ? appDuration : tx("Invalid")}</span> · <strong>{tx("Rate:")}</strong> {tx(appRate.label)} ({appRate.badge})
+                  <strong>{tx("Claimed Duration:")}</strong> <span data-testid="ot-duration">{appHours > 0 ? appDuration : tx("Invalid")}</span> · <strong>{tx("Rate:")}</strong> {tx(publicHolidayDayLabel(appRate.label, appRate.badge))} ({appRate.badge})
                 </span>
                 <span className="pill p-blue">
                   {isHm ? tx("HM Approved Immediately") : isHod || staff.role === "hr" || isAdminLikeRole(staff.role) ? tx("Routes to Hotel Manager") : tx("Routes: HOD → HM")}
                 </span>
               </div>
               <div className="small" style={{ marginTop: 4 }}>
-                {tx("OT Group:")} {OT_GROUPS.find((g) => g.id === myOtGroup)?.label || tx("All OT")}
+                {tx("OT Group:")} {tx(publicHolidayGroupLabel(OT_GROUPS.find((g) => g.id === myOtGroup)?.label || "All OT"))}
                 {sa.v33Policy.warnOver12h && appHours + 8 > 12 ? " " + tx("· EA 1955 Warning: Total workday (shift + OT) exceeds 12 hours.") + "" : ""}
                 {sa.v33Policy.warnOver104Ot && myMonthlyOtHours + appHours > 104 ? " " + tx("· EA 1955 Warning: Monthly OT exceeds 104h limit.") + "" : ""}
               </div>
@@ -1871,7 +1872,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
                   <select className="sel" value={mgrDayType} onChange={(e) => setMgrDayType(e.target.value as OtDayCode)}>
                     {(["W", "R", "O", "P"] as OtDayCode[]).map((code) => (
                       <option key={code} value={code}>
-                        {tx(OT_DAY_RATES[code].label)} ({OT_DAY_RATES[code].badge})
+                        {tx(publicHolidayDayLabel(OT_DAY_RATES[code].label, OT_DAY_RATES[code].badge))} ({OT_DAY_RATES[code].badge})
                       </option>
                     ))}
                   </select>
@@ -2575,7 +2576,7 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
         {mode === "register" && (
           <div className="box soft" style={{ marginTop: 12 }}>
             <div className="row" style={{ marginBottom: 6, flexWrap: "wrap", gap: 6 }}>
-              <strong>{tx("Per-Staff Monthly Drill-Down (P / L / E / A / LV / PH / Off / NS)")}</strong>
+              <strong>{tx(SHOW_PUBLIC_HOLIDAYS_UI ? "Per-Staff Monthly Drill-Down (P / L / E / A / LV / PH / Off / NS)" : "Per-Staff Monthly Drill-Down (P / L / E / A / LV / Off / NS)")}</strong>
               <select className="sel" style={{ maxWidth: 210 }} value={drillId} onChange={(e) => setDrillId(e.target.value)}>
                 {rows.map((p) => (
                   <option key={p.id} value={p.id}>{displayName(p)}{p.attendanceStartsFrom ? " " + tx("(Starts") + " " + p.attendanceStartsFrom + ")" : ""}</option>
@@ -2595,7 +2596,7 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
                     const ledgerRec = (sa.dailyLedger || []).find((r) => r.staffId === target.id && r.date === d);
                     let code = d > drillToday ? "SCH" : ledgerRec ? (ledgerRec.status === "Late" ? "L" : ledgerRec.status === "Absent" ? "A" : "P") : (isLiveServerMode() ? "—" : "P");
                     if (target.attendanceStartsFrom && d < target.attendanceStartsFrom) code = "NS";
-                    else if (isStaffPublicHoliday(target, d, sa).isPh) code = "PH";
+                    else if (isStaffPublicHoliday(target, d, sa).isPh) code = SHOW_PUBLIC_HOLIDAYS_UI ? "PH" : "Off";
                     else if (sa.leaves.some((l) => l.staffId === target.id && l.status === "Approved" && l.from <= d && l.to >= d)) code = "LV";
                     else if (rd && (rd.kind === "off" || rd.kind === "rest")) code = "Off";
                     else if (d === drillToday && target.status === "Absent") code = "A";
@@ -2687,10 +2688,10 @@ function RosterView({ sa, setSa, staff, onToast, viewMode = "manager" }: P & { v
     const projected = key >= hotelToday;
     const onDuty = kind === "work" && !leaveHit;
     let time = "";
-    if (entry?.calendarCode) time = entry.calendarCode;
+    if (entry?.calendarCode) time = calendarCodeDisplay(entry.calendarCode);
     else if (leaveHit) time = leaveTypeToServer(leaveHit.type);
     else if (!entry) time = "";
-    else if (kind === "ph") time = "PH";
+    else if (kind === "ph") time = SHOW_PUBLIC_HOLIDAYS_UI ? "PH" : "Off";
     else if (kind === "leave") time = entry.leaveType || "LV";
     else if (entry.statusCode === "NS") time = "NS";
     else if (kind === "work") time = projected ? (person?.defaultShiftCode || shiftText) : (person?.defaultShiftCode || shiftText);

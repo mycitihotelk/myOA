@@ -69,6 +69,7 @@ runSuite(
 
 const repoRoot = root;
 runSuite("end-shift UI", "node", ["tests/end-shift-check-ui.test.mjs"], repoRoot);
+runSuite("hide public holidays UI", "node", ["tests/hide-public-holidays-ui.test.mjs"], repoRoot);
 runSuite("add new user modal", "node", ["tests/add-new-user-modal.test.mjs"], repoRoot);
 runSuite("staff invite pwa", "node", ["tests/staff-invite-pwa.test.mjs"], repoRoot);
 runSuite("camera", "node", ["tests/production-photo-capture.test.mjs"], repoRoot);
