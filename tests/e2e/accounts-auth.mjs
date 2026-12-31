@@ -73,7 +73,9 @@ export async function run(h) {
     await clickTile(pAB, "Admin Settings");
     const usrCardAB = pAB.locator(".box").filter({ hasText: "2. Roles, Permissions & Staff Directory" }).first();
     await usrCardAB.locator("button", { hasText: "Open Wizard" }).click(); await pAB.waitForTimeout(200);
+    await pAB.locator("[data-testid='add-new-user-pill']").click(); await pAB.waitForTimeout(150);
     const addLabels = await pAB.locator("[data-testid='add-user-roles-group'] label").allInnerTexts();
+    await pAB.locator("[data-testid='add-new-user-cancel']").click(); await pAB.waitForTimeout(150);
     const addHasAll = ["Accounts Manager", "Accounts Staff", "Maintenance Supervisor"].every((l) => addLabels.map((s) => s.trim()).includes(l));
     const deptOpts = await pAB.locator("select.sel option").allInnerTexts();
     const deptHasAccounts = deptOpts.map((s) => s.trim()).includes("Accounts");

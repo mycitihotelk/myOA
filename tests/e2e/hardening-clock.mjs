@@ -288,6 +288,7 @@ export async function run(h) {
     record(SEC_NICK, "POS", "N12: Manager holding HK Manager + HR Manager shows 'HK Manager + HR Manager' under nickname in Admin Users", farah2.sub === "HK Manager + HR Manager", JSON.stringify(farah2));
 
     // Inline Edit Nickname persists and propagates
+    await pg.locator("[data-testid='edit-staff-att-0007']").click(); await pg.waitForTimeout(150);
     await pg.locator("[data-testid='nickname-input-att-0007']").fill("SitiQA");
     await pg.locator("[data-testid='nickname-save-att-0007']").click(); await pg.waitForTimeout(250);
     const siti2 = await readRow("att-0007");

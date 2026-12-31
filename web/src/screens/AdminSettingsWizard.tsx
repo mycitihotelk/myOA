@@ -1,5 +1,5 @@
 import { registerTranslationPack, tx } from "../i18nV33";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ASSIGNABLE_ROLE_META,
   AssignableRole,
@@ -889,6 +889,10 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
   const [newStaffAl, setNewStaffAl] = useState("14");
   const [newStaffMl, setNewStaffMl] = useState("98");
   const [newStaffPl, setNewStaffPl] = useState("7");
+  const [addUserOpen, setAddUserOpen] = useState(false);
+  const [addUserError, setAddUserError] = useState("");
+  const addUserBusyRef = useRef(false);
+  const [editingStaffUid, setEditingStaffUid] = useState<string | null>(null);
   const [editingRolesUid, setEditingRolesUid] = useState<string | null>(null);
   const [editingRolesDraft, setEditingRolesDraft] = useState<AssignableRole[]>([]);
   const [nicknameDrafts, setNicknameDrafts] = useState<Record<string, string>>({});
@@ -945,6 +949,29 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
     setDraft((prev) => updater(prev));
     setDirty(true);
   };
+
+  const closeAddUserModal = () => {
+    setAddUserOpen(false);
+    setAddUserError("");
+  };
+
+  useEffect(() => {
+    if (!addUserOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeAddUserModal();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [addUserOpen]);
+
+  useEffect(() => {
+    if (!editingStaffUid) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setEditingStaffUid(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [editingStaffUid]);
 
   if (!allowed) {
     return (
@@ -1257,7 +1284,33 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
               {draft.supervisorCanCreateOt ? tx("ON (Conflict!)") : tx("OFF (Locked)")}
             </button>
           </div>
-          <strong className="small">{tx("Staff / Users Directory (v33")} <code>{tx("users")}</code> {tx("· Assignable Multi-Roles & Per-Staff Flags)")}</strong>
+          <div className="row" style={{ marginBottom: 8 }}>
+            <strong className="small">{tx("Staff / Users Directory (v33")} <code>{tx("users")}</code> {tx("· Assignable Multi-Roles & Per-Staff Flags)")}</strong>
+            <button
+              type="button"
+              className="pill p-blue"
+              style={{ border: 0, cursor: "pointer" }}
+              data-testid="add-new-user-pill"
+              onClick={() => { setAddUserError(""); setAddUserOpen(true); }}
+            >
+              {tx("Add New User")}
+            </button>
+          </div>
+          {addUserOpen && (
+            <div
+              className="modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-label={tx("Add New User")}
+              data-testid="add-new-user-modal"
+              style={{ zIndex: 1100 }}
+              onClick={(e) => { if (e.target === e.currentTarget) closeAddUserModal(); }}
+            >
+              <div className="modal-card" data-testid="add-new-user-form" onClick={(e) => e.stopPropagation()}>
+                <div className="row" style={{ marginBottom: 8 }}>
+                  <strong className="small">{tx("Add New User")}</strong>
+                  <button type="button" className="btn grey sm" aria-label={tx("Close")} data-testid="add-new-user-close" onClick={closeAddUserModal}>✕</button>
+                </div>
           <div className="grid-2" style={{ gap: 6, marginTop: 6, marginBottom: 6 }}>
             <input className="inp" placeholder={isLiveServerMode() ? tx("Staff Code (0001)") : tx("Staff Code (e.g. MC-0025)")} value={newStaffCode} onChange={(e) => setNewStaffCode(e.target.value)} />
             <input className="inp" placeholder={tx("Full Name")} value={newStaffName} onChange={(e) => setNewStaffName(e.target.value)} />
@@ -1309,10 +1362,24 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
               })}
             </div>
           </div>
+          {addUserError && <div className="small" data-testid="add-new-user-error" style={{ color: "#b91c1c", marginBottom: 8 }}>{addUserError}</div>}
+          <div className="row-start" style={{ gap: 6 }}>
           <button
             className="btn blue sm"
+            data-testid="add-new-user-submit"
             disabled={!newStaffCode.trim() || !newStaffName.trim() || newStaffRoles.length === 0}
             onClick={ () => {
+              if (addUserBusyRef.current) {
+                console.error("admin.add_user_skipped", "submit already in progress");
+                return;
+              }
+              if (!newStaffCode.trim() || !newStaffName.trim() || newStaffRoles.length === 0) {
+                console.error("admin.add_user_skipped", "missing staff code, name, or roles");
+                setAddUserError("Staff code, full name, and at least one role are required");
+                return;
+              }
+              addUserBusyRef.current = true;
+              try {
               const uid = "att-man-" + Date.now();
               const nick = newStaffNickname.trim();
               const primaryMeta = getAssignableRoleMeta(newStaffRoles[0]);
@@ -1344,10 +1411,24 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
               setNewStaffNickname("");
               setNewStaffRoles(["hk_staff"]);
               onToast("Added staff member with assigned role(s)");
+              setAddUserError("");
+              setAddUserOpen(false);
+              } catch (err) {
+                const message = err instanceof Error ? err.message : "Error";
+                console.error("admin.add_user_failed", message);
+                setAddUserError(message);
+              } finally {
+                addUserBusyRef.current = false;
+              }
             }}
           >
             {tx("+ Add Staff Manually")}
           </button>
+            <button type="button" className="btn grey sm" data-testid="add-new-user-cancel" onClick={closeAddUserModal}>{tx("Cancel")}</button>
+          </div>
+              </div>
+            </div>
+          )}
           {pendingDeleteUid && (() => {
             const target = sa.people.find((x) => x.id === pendingDeleteUid);
             if (!target) return null;
@@ -1404,7 +1485,7 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
           })()}
           <div className="tbl-wrap users-dir-wrap" style={{ marginTop: 8 }}>
             <table className="tbl users-dir-table" data-testid="users-table">
-              <thead><tr><th>{tx("Code")}</th><th>{tx("Name")}</th><th>{tx("Assigned Roles")}</th><th>{tx("Anywhere")}</th><th>{tx("Can claim OT")}</th><th>{tx("Resign Date")}</th><th>{tx("Status")}</th><th>{tx("Actions")}</th>{canImpersonate && onViewAsUser && <th>{tx("View")}</th>}</tr></thead>
+              <thead><tr><th>{tx("Code")}</th><th>{tx("Name")}</th><th>{tx("Assigned Roles")}</th><th>{tx("Status")}</th><th>{tx("Actions")}</th></tr></thead>
               <tbody>
                 {[...sa.people].sort((a, b) => Number(!a.active) - Number(!b.active)).map((p) => {
                   const pRoles: AssignableRole[] =
@@ -1420,100 +1501,18 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
                         <td className="ud-name" data-label="Name">
                           <strong data-testid={"user-nick-" + p.id}>{(p.nickname || "").trim() || <span style={{ color: "#94a3b8", fontWeight: 600 }}>{tx("No nickname set")}</span>}</strong>
                           <div className="small user-legal-name" data-testid={"user-legal-name-" + p.id} style={{ color: "#334155" }}>{tx("Full name:")} {p.name}</div>
+                          <div className="small" data-testid={"user-dept-" + p.id} style={{ color: "#64748b" }}>{p.dept}</div>
                           <div className="small user-role-subtitle" data-testid={"user-subtitle-" + p.id} style={{ color: "#64748b" }}>{userRoleSubtitle(p)}</div>
-                          {canEditNickname && (
-                            <div className="row" style={{ gap: 4, marginTop: 4, flexWrap: "wrap" }}>
-                              <input
-                                className="inp"
-                                style={{ flex: "1 1 110px", minWidth: 0, padding: "3px 6px", fontSize: 12 }}
-                                aria-label={"" + tx("Nickname for") + " " + p.name}
-                                placeholder={tx("Edit Nickname")}
-                                data-testid={"nickname-input-" + p.id}
-                                value={nicknameDrafts[p.id] ?? (p.nickname || "")}
-                                onChange={(e) => setNicknameDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
-                              />
-                              <button
-                                type="button"
-                                className="btn blue sm"
-                                style={{ padding: "3px 8px", fontSize: 11 }}
-                                data-testid={"nickname-save-" + p.id}
-                                disabled={savingNicknameUid === p.id || (nicknameDrafts[p.id] ?? (p.nickname || "")).trim() === (p.nickname || "").trim()}
-                                onClick={() => { void saveNickname(p); }}
-                              >
-                                {savingNicknameUid === p.id ? tx("Saving...") : tx("Save Nickname")}
-                              </button>
-                            </div>
-                          )}
-                          {canEditNickname && !isSuperuserRow && (p.role === "other" || !isNonStaffRole(p.role)) && (
-                            <>
-                              <AlEntitledField person={p} sa={sa} setSa={setSa} staff={staff} onToast={onToast} />
-                              <Leave2027Fields person={p} sa={sa} setSa={setSa} staff={staff} onToast={onToast} />
-                            </>
-                          )}
                         </td>
                         <td className="ud-roles" data-label="Assigned Roles">
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }} data-testid={"user-roles-" + p.id}>
                             {pRoles.map((r) => (
                               <span key={r} className="role-badge">{getAssignableRoleMeta(r).label}</span>
                             ))}
-                            <button
-                              type="button"
-                              className="btn outline sm"
-                              style={{ padding: "2px 7px", fontSize: 11 }}
-                              data-testid={"edit-roles-" + p.id}
-                              onClick={() => {
-                                if (isEditing) {
-                                  setEditingRolesUid(null);
-                                } else {
-                                  setEditingRolesUid(p.id);
-                                  setEditingRolesDraft([...pRoles]);
-                                  setEditNickDraft(p.nickname || "");
-                                  setEditLegalDraft(p.name || "");
-                                }
-                              }}
-                            >
-                              {isEditing ? tx("Close") : tx("Edit Roles")}
-                            </button>
                           </div>
                         </td>
-                        <td className="ud-anywhere" data-label="Anywhere">
-                          <button
-                            className={"btn sm " + (p.anywhere ? "green" : "grey")}
-                            onClick={ () => setSa((prev) => ({ ...prev, people: prev.people.map((x) => (x.id === p.id ? { ...x, anywhere: !x.anywhere } : x)) }))}
-                          >
-                            {p.anywhere ? tx("Yes") : tx("No")}
-                          </button>
-                        </td>
-                        <td className="ud-ot" data-label="Can claim OT">
-                          <label className="small" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            <input
-                              type="checkbox"
-                              data-testid={"can-claim-ot-" + p.id}
-                              checked={p.canClaimOt !== false && staffCanClaimOt(p, p.role)}
-                              onChange={async (e) => {
-                                const next = e.target.checked;
-                                try {
-                                  if (isLiveServerMode()) await apiUpdateUser(p.uid || p.id, { canClaimOt: next });
-                                } catch (err) {
-                                  onToast("Could not update Can claim OT: " + (err instanceof Error ? err.message : String(err)));
-                                  return;
-                                }
-                                setSa((prev) => ({ ...prev, people: prev.people.map((x) => (x.id === p.id ? { ...x, canClaimOt: next } : x)) }));
-                              }}
-                            />
-                            {tx("Can claim OT")}
-                          </label>
-                        </td>
-                        <td className="ud-resign" data-label="Resign Date">
-                          <input
-                            className="inp"
-                            style={{ width: 120, padding: "2px 4px", fontSize: 11.5 }}
-                            type="date"
-                            value={p.resignDate || ""}
-                            onChange={(e) => setSa((prev) => ({ ...prev, people: prev.people.map((x) => (x.id === p.id ? { ...x, resignDate: e.target.value || undefined } : x)) }))}
-                          />
-                        </td>
                         <td className="ud-status" data-label="Status">
+                          <div className="row-start" style={{ gap: 4, flexWrap: "wrap" }}>
                           <span
                             className={"pill " + (p.active ? "green" : "grey")}
                             data-testid={"user-status-" + p.id}
@@ -1524,6 +1523,9 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
                           >
                             {p.active ? tx("Active") : tx("Inactive")}
                           </span>
+                          {p.canClaimOt !== false && staffCanClaimOt(p, p.role) && <span className="pill p-amber" data-testid={"user-ot-" + p.id}>{tx("OT")}</span>}
+                          <span className="pill p-blue" data-testid={"user-al-" + p.id}>{tx("AL Entitled")} {alSplitOf(sa, p.id).currentYear}</span>
+                          </div>
                         </td>
                         <td className="ud-actions" data-label="Actions">
                           {(() => {
@@ -1544,6 +1546,31 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
                             const busy = userActionBusyUid === p.id;
                             return (
                               <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                                <button
+                                    type="button"
+                                    className="btn outline sm"
+                                    data-testid={"edit-staff-" + p.id}
+                                    onClick={() => setEditingStaffUid(p.id)}
+                                  >
+                                    {tx("Edit")}
+                                  </button>
+                                <button
+                                    type="button"
+                                    className="btn outline sm"
+                                    data-testid={"edit-roles-" + p.id}
+                                    onClick={() => {
+                                      if (isEditing) {
+                                        setEditingRolesUid(null);
+                                      } else {
+                                        setEditingRolesUid(p.id);
+                                        setEditingRolesDraft([...pRoles]);
+                                        setEditNickDraft(p.nickname || "");
+                                        setEditLegalDraft(p.name || "");
+                                      }
+                                    }}
+                                  >
+                                    {isEditing ? tx("Close") : tx("Edit Roles")}
+                                  </button>
                                 <button
                                     type="button"
                                     className={"btn sm " + (p.active ? "grey" : "green")}
@@ -1588,30 +1615,24 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
                                   >
                                     {tx("Delete")}
                                   </button>
+                                {canImpersonate && onViewAsUser && p.active && p.role !== "superuser" && (
+                                  <button
+                                    type="button"
+                                    className="btn outline sm"
+                                    data-testid={"user-mgmt-view-as-" + p.id}
+                                    onClick={() => onViewAsUser(p.id)}
+                                  >
+                                    {tx("View as")}
+                                  </button>
+                                )}
                               </div>
                             );
                           })()}
                         </td>
-                        {canImpersonate && onViewAsUser && (
-                          <td className="ud-view" data-label="View">
-                            {p.active && p.role !== "superuser" ? (
-                              <button
-                                type="button"
-                                className="btn outline sm"
-                                data-testid={"user-mgmt-view-as-" + p.id}
-                                onClick={() => onViewAsUser(p.id)}
-                              >
-                                {tx("View as")}
-                              </button>
-                            ) : (
-                              <span className="small">—</span>
-                            )}
-                          </td>
-                        )}
                       </tr>
                       {isEditing && (
                         <tr className="users-dir-edit" data-testid={"edit-roles-row-" + p.id}>
-                          <td colSpan={canImpersonate && onViewAsUser ? 8 : 7} style={{ background: "#f8fafc", padding: "8px 10px" }}>
+                          <td colSpan={5} style={{ background: "#f8fafc", padding: "8px 10px" }}>
                             <div className="small" style={{ fontWeight: 700, color: "#0f172a" }}>
                               {tx("Assign Role(s) for")} {displayName(p)}:
                             </div>
@@ -1714,6 +1735,106 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
               </tbody>
             </table>
           </div>
+          {editingStaffUid && (() => {
+            const p = sa.people.find((x) => x.id === editingStaffUid);
+            if (!p) {
+              console.error("admin.edit_staff_missing", editingStaffUid);
+              return null;
+            }
+            const pRoles: AssignableRole[] =
+              p.assignedRoles && p.assignedRoles.length > 0
+                ? p.assignedRoles
+                : [roleIdToDefaultAssignableRole(p.role, p.dept)];
+            const isSuperuserRow = p.role === "superuser" || pRoles.includes("superuser");
+            return (
+              <div
+                className="modal-backdrop"
+                role="dialog"
+                aria-modal="true"
+                aria-label={tx("Edit Staff")}
+                data-testid="edit-staff-modal"
+                style={{ zIndex: 1100 }}
+                onClick={(e) => { if (e.target === e.currentTarget) setEditingStaffUid(null); }}
+              >
+                <div className="modal-card" data-testid="edit-staff-form" onClick={(e) => e.stopPropagation()}>
+                  <div className="row" style={{ marginBottom: 8 }}>
+                    <strong className="small">{tx("Edit Staff")} · {displayName(p)}</strong>
+                    <button type="button" className="btn grey sm" aria-label={tx("Close")} data-testid="edit-staff-close" onClick={() => setEditingStaffUid(null)}>✕</button>
+                  </div>
+                  {canEditNickname && (
+                    <div className="row" style={{ gap: 4, marginBottom: 8, flexWrap: "wrap" }}>
+                      <input
+                        className="inp"
+                        style={{ flex: "1 1 110px", minWidth: 0, padding: "3px 6px", fontSize: 12 }}
+                        aria-label={"" + tx("Nickname for") + " " + p.name}
+                        placeholder={tx("Edit Nickname")}
+                        data-testid={"nickname-input-" + p.id}
+                        value={nicknameDrafts[p.id] ?? (p.nickname || "")}
+                        onChange={(e) => setNicknameDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
+                      />
+                      <button
+                        type="button"
+                        className="btn blue sm"
+                        style={{ padding: "3px 8px", fontSize: 11 }}
+                        data-testid={"nickname-save-" + p.id}
+                        disabled={savingNicknameUid === p.id || (nicknameDrafts[p.id] ?? (p.nickname || "")).trim() === (p.nickname || "").trim()}
+                        onClick={() => { void saveNickname(p); }}
+                      >
+                        {savingNicknameUid === p.id ? tx("Saving...") : tx("Save Nickname")}
+                      </button>
+                    </div>
+                  )}
+                  {canEditNickname && !isSuperuserRow && (p.role === "other" || !isNonStaffRole(p.role)) && (
+                    <>
+                      <AlEntitledField person={p} sa={sa} setSa={setSa} staff={staff} onToast={onToast} />
+                      <Leave2027Fields person={p} sa={sa} setSa={setSa} staff={staff} onToast={onToast} />
+                    </>
+                  )}
+                  <div className="row-start" style={{ gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+                    <span className="small">{tx("Anywhere")}</span>
+                    <button
+                      className={"btn sm " + (p.anywhere ? "green" : "grey")}
+                      data-testid={"user-anywhere-" + p.id}
+                      onClick={ () => setSa((prev) => ({ ...prev, people: prev.people.map((x) => (x.id === p.id ? { ...x, anywhere: !x.anywhere } : x)) }))}
+                    >
+                      {p.anywhere ? tx("Yes") : tx("No")}
+                    </button>
+                  </div>
+                  <label className="small" style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 8 }}>
+                    <input
+                      type="checkbox"
+                      data-testid={"can-claim-ot-" + p.id}
+                      checked={p.canClaimOt !== false && staffCanClaimOt(p, p.role)}
+                      onChange={async (e) => {
+                        const next = e.target.checked;
+                        try {
+                          if (isLiveServerMode()) await apiUpdateUser(p.uid || p.id, { canClaimOt: next });
+                        } catch (err) {
+                          onToast("Could not update Can claim OT: " + (err instanceof Error ? err.message : String(err)));
+                          return;
+                        }
+                        setSa((prev) => ({ ...prev, people: prev.people.map((x) => (x.id === p.id ? { ...x, canClaimOt: next } : x)) }));
+                      }}
+                    />
+                    {tx("Can claim OT")}
+                  </label>
+                  <div style={{ marginTop: 8 }}>
+                    <label className="small">{tx("Resign Date")}</label>
+                    <input
+                      className="inp"
+                      data-testid={"resign-date-" + p.id}
+                      type="date"
+                      value={p.resignDate || ""}
+                      onChange={(e) => setSa((prev) => ({ ...prev, people: prev.people.map((x) => (x.id === p.id ? { ...x, resignDate: e.target.value || undefined } : x)) }))}
+                    />
+                  </div>
+                  <div className="row-start" style={{ gap: 6, marginTop: 10 }}>
+                    <button type="button" className="btn grey sm" data-testid="edit-staff-cancel" onClick={() => setEditingStaffUid(null)}>{tx("Cancel")}</button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
         </div>
 ) : (
         <ImportCsvXlsx template="staff_directory" sa={sa} setSa={setSa} staff={staff} onToast={onToast} />

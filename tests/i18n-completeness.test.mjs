@@ -110,6 +110,17 @@ for (const l of NON_EN) {
 }
 setUiLang("en");
 check("English returns source text", tx("Return to Superuser") === "Return to Superuser" && tr("en", "Clocked In") === "Clocked In");
+check("English Add New User returns source text", tr("en", "Add New User") === "Add New User" && tx("Add New User") === "Add New User");
+for (const l of NON_EN) {
+  const translated = tr(l, "Add New User");
+  check(l + " translates Add New User", translated !== "Add New User" && String(translated || "").trim().length > 0, translated);
+}
+check("English Edit Staff returns source text", tr("en", "Edit Staff") === "Edit Staff" && tx("Edit Staff") === "Edit Staff");
+for (const l of NON_EN) {
+  const translated = tr(l, "Edit Staff");
+  check(l + " translates Edit Staff", translated !== "Edit Staff" && String(translated || "").trim().length > 0, translated);
+  check(l + " translates Edit", tr(l, "Edit") !== "Edit" && String(tr(l, "Edit") || "").trim().length > 0, tr(l, "Edit"));
+}
 check("no hardcoded JSX text remains outside i18n", hardcoded.length === 0, "count=" + hardcoded.length + " " + hardcoded.slice(0, 10).join(" | "));
 
 const strayAbbrev = [];
