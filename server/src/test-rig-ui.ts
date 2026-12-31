@@ -19,13 +19,28 @@ export const TEST_RIG_HTML = `<!DOCTYPE html>
     button.ghost { background: #334155; }
     button.danger { background: var(--danger); }
     input { border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
-    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 12px; padding: 12px; }
-    .phones-pane, .monitor, .gate { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 360px); gap: 12px; padding: 12px; }
+    .phones-pane, .monitor, .gate { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-width: 0; }
     .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
-    .phone-grid { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 8px; }
-    .phone { width: 390px; flex: 0 0 390px; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: #0f172a; }
-    .phone-head { display: flex; gap: 6px; align-items: center; padding: 8px; background: #1e293b; color: #e2e8f0; }
-    .phone iframe { width: 390px; height: 844px; border: 0; background: white; }
+    .phone-thumbs { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; flex: 1 1 240px; min-width: 0; }
+    .phone-thumb { display: flex; gap: 8px; align-items: center; background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 10px; padding: 6px 8px; cursor: pointer; max-width: 220px; }
+    .phone-thumb.active { border-color: var(--pri); background: #0f172a; }
+    .phone-thumb-preview { width: 28px; height: 48px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); flex: 0 0 auto; }
+    .phone-thumb-meta { min-width: 0; flex: 1 1 auto; }
+    .phone-thumb-slot { font-size: 11px; color: #94a3b8; }
+    .phone-thumb-name { font-weight: 700; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .phone-thumb-role { font-size: 11px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .phone-thumb-remove { background: var(--danger); padding: 2px 7px; border-radius: 6px; flex: 0 0 auto; }
+    .phone-grid { display: flex; gap: 12px; position: relative; overflow: hidden; padding-bottom: 8px; min-width: 0; }
+    .phone { width: calc((100% - 12px) / 2); max-width: 390px; flex: 1 1 0; min-width: 0; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: #0f172a; }
+    .phone-active[data-stage="0"] { order: 0; }
+    .phone-active[data-stage="1"] { order: 1; }
+    .phone-parked { position: absolute; left: -12000px; top: 0; width: 390px; max-width: 390px; flex: 0 0 390px; visibility: hidden; pointer-events: none; order: 9; }
+    .phone-head { display: flex; gap: 6px; align-items: center; padding: 8px; background: #1e293b; color: #e2e8f0; min-width: 0; }
+    .phone-head strong { flex: 0 0 auto; }
+    .phone-head select { min-width: 0; flex: 1; max-width: 100%; text-overflow: ellipsis; }
+    .phone-head button { flex: 0 0 auto; }
+    .phone iframe { width: 100%; height: min(844px, calc(100vh - 220px)); min-height: 560px; border: 0; background: white; display: block; }
     .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
     .tab { background: #e2e8f0; color: #0f172a; }
     .tab.active { background: var(--pri); color: white; }
@@ -73,6 +88,7 @@ export const TEST_RIG_HTML = `<!DOCTYPE html>
       <section class="phones-pane">
         <div class="toolbar">
           <button type="button" id="add-phone">+ Add Phone</button>
+          <div id="phone-thumbs" class="phone-thumbs"></div>
           <span id="phone-count" class="muted"></span>
         </div>
         <div id="phone-grid" class="phone-grid"></div>
@@ -99,6 +115,7 @@ export const TEST_RIG_JS = `const gate = document.getElementById("gate");
 const workbench = document.getElementById("workbench");
 const gateError = document.getElementById("gate-error");
 const phoneGrid = document.getElementById("phone-grid");
+const phoneThumbs = document.getElementById("phone-thumbs");
 const feedList = document.getElementById("feed-list");
 const inventoryView = document.getElementById("inventory-view");
 const workflowView = document.getElementById("workflow-view");
@@ -111,7 +128,9 @@ let staff = [];
 let nextSlot = 1;
 let lastEventId = 0;
 let feedItems = [];
+let addingPhone = false;
 const phones = [];
+const activeSlots = [];
 
 function el(tag, attrs, text) {
   const node = document.createElement(tag);
@@ -133,6 +152,36 @@ function stockText(stock) {
   const entries = Object.entries(stock || {}).filter(([, n]) => Number(n) !== 0);
   if (!entries.length) return "none";
   return entries.map(([k, v]) => k + " " + v).join(", ");
+}
+
+function formatFeedTimeMyt(iso) {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return String(iso);
+  const shifted = new Date(ms + 8 * 3600 * 1000);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const day = String(shifted.getUTCDate());
+  const month = months[shifted.getUTCMonth()] || "";
+  const hh = String(shifted.getUTCHours()).padStart(2, "0");
+  const mm = String(shifted.getUTCMinutes()).padStart(2, "0");
+  const ss = String(shifted.getUTCSeconds()).padStart(2, "0");
+  return day + " " + month + ", " + hh + ":" + mm + ":" + ss + " MYT";
+}
+
+function staffByUid(uid) {
+  return staff.find((s) => s.uid === uid) || null;
+}
+
+function phoneIdentity(phone) {
+  const uid = phone.uid || (phone.select && phone.select.value) || "";
+  const person = uid ? staffByUid(uid) : null;
+  if (!person) return { name: "Not signed in", roleLine: "" };
+  const nick = String(person.nickname || "").trim();
+  const full = String(person.name || "").trim();
+  return {
+    name: nick || full || "Not signed in",
+    roleLine: [person.role, person.department].filter(Boolean).join(" · "),
+  };
 }
 
 function renderInventory(snapshot) {
@@ -217,7 +266,7 @@ function renderFeed(items) {
   }
   for (const item of rows) {
     const li = el("li");
-    li.appendChild(el("div", { className: "muted" }, (item.simulatedAt || item.at || "") + (item.slotId ? " · slot " + item.slotId : "") + " · HTTP " + item.status));
+    li.appendChild(el("div", { className: "muted" }, formatFeedTimeMyt(item.simulatedAt || item.at || "") + (item.slotId ? " · slot " + item.slotId : "") + " · HTTP " + item.status));
     li.appendChild(el("div", null, (item.actorNickname || item.actorName || "Anonymous") + " · " + (item.actorRole || "unknown") + " · " + item.method + " " + item.path));
     li.appendChild(el("div", null, item.summary || ""));
     const ul = el("ul");
@@ -259,61 +308,216 @@ function staffOptions(select) {
   }
 }
 
+function findPhone(slotId) {
+  return phones.find((p) => p.slotId === slotId) || null;
+}
+
+function fillActiveSlots() {
+  for (const phone of phones) {
+    if (activeSlots.length >= 2) break;
+    if (!activeSlots.includes(phone.slotId)) activeSlots.push(phone.slotId);
+  }
+}
+
+function renderThumbs() {
+  clear(phoneThumbs);
+  if (phones.length <= 2) {
+    phoneThumbs.classList.add("hidden");
+    return;
+  }
+  phoneThumbs.classList.remove("hidden");
+  for (const phone of phones) {
+    const identity = phoneIdentity(phone);
+    const active = activeSlots.includes(phone.slotId);
+    const thumb = el("div", {
+      className: "phone-thumb" + (active ? " active" : ""),
+      "data-slot-id": phone.slotId,
+      "data-active": active ? "true" : "false",
+      role: "button",
+      tabindex: "0",
+    });
+    thumb.appendChild(el("div", { className: "phone-thumb-preview" }));
+    const meta = el("div", { className: "phone-thumb-meta" });
+    meta.appendChild(el("div", { className: "phone-thumb-slot" }, "Slot " + phone.slotId));
+    meta.appendChild(el("div", { className: "phone-thumb-name" }, identity.name));
+    meta.appendChild(el("div", { className: "phone-thumb-role" }, identity.roleLine || "No role"));
+    thumb.appendChild(meta);
+    const remove = el("button", { type: "button", className: "phone-thumb-remove", "data-slot-id": phone.slotId }, "×");
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      removePhone(phone.slotId);
+    });
+    thumb.appendChild(remove);
+    thumb.addEventListener("click", () => activateSlot(phone.slotId));
+    thumb.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        activateSlot(phone.slotId);
+      }
+    });
+    phoneThumbs.appendChild(thumb);
+  }
+}
+
+function layoutPhones() {
+  for (const phone of phones) {
+    const stage = activeSlots.indexOf(phone.slotId);
+    if (stage >= 0) {
+      phone.el.classList.add("phone-active");
+      phone.el.classList.remove("phone-parked");
+      phone.el.setAttribute("data-stage", String(stage));
+    } else {
+      phone.el.classList.add("phone-parked");
+      phone.el.classList.remove("phone-active");
+      phone.el.removeAttribute("data-stage");
+    }
+  }
+  phoneCount.textContent = phones.length + " phones";
+  renderThumbs();
+}
+
+function activateSlot(slotId) {
+  const phone = findPhone(slotId);
+  if (!phone) {
+    console.error("rig_activate_missing", slotId);
+    return;
+  }
+  if (activeSlots.includes(slotId)) {
+    console.error("rig_activate_skipped", slotId, "already on the active stage");
+    return;
+  }
+  if (activeSlots.length < 2) {
+    activeSlots.push(slotId);
+  } else {
+    activeSlots[1] = slotId;
+  }
+  layoutPhones();
+}
+
+function removePhone(slotId) {
+  const phone = findPhone(slotId);
+  if (!phone) {
+    console.error("rig_remove_missing", slotId);
+    return;
+  }
+  phone.el.remove();
+  const idx = phones.findIndex((p) => p.slotId === slotId);
+  if (idx >= 0) phones.splice(idx, 1);
+  const activeIdx = activeSlots.indexOf(slotId);
+  if (activeIdx >= 0) activeSlots.splice(activeIdx, 1);
+  fillActiveSlots();
+  layoutPhones();
+}
+
 function refreshStaffSelects() {
   for (const phone of phones) {
-    const select = phone.el.querySelector("select");
+    const select = phone.select;
     const current = select.value;
     staffOptions(select);
     select.value = current;
   }
+  renderThumbs();
+}
+
+async function refreshPhoneIdentity(phone) {
+  const res = await fetch("/slot/" + phone.slotId + "/api/auth/me", { credentials: "include" });
+  if (res.status === 401) {
+    phone.uid = "";
+    return;
+  }
+  if (!res.ok) {
+    console.error("rig_slot_me_failed", phone.slotId, res.status);
+    return;
+  }
+  const body = await res.json().catch((err) => {
+    console.error("rig_slot_me_json_failed", phone.slotId, err instanceof Error ? err.message : String(err));
+    return null;
+  });
+  if (!body) return;
+  const user = body.user || body;
+  phone.uid = user && user.uid ? String(user.uid) : "";
+  if (phone.uid && phone.select && Array.from(phone.select.options).some((o) => o.value === phone.uid)) {
+    phone.select.value = phone.uid;
+  }
+}
+
+async function refreshAllPhoneIdentities() {
+  for (const phone of phones) {
+    await refreshPhoneIdentity(phone);
+  }
+  renderThumbs();
 }
 
 function addPhone() {
+  if (addingPhone) {
+    console.error("rig_add_phone_skipped", "add already in progress");
+    return;
+  }
   if (phones.length >= 6) {
+    console.error("rig_add_phone_skipped", "workbench already has 6 phones");
     alert("The workbench supports up to 6 phones.");
     return;
   }
-  const slotId = String(nextSlot++);
-  const wrap = el("article", { className: "phone" });
-  const head = el("div", { className: "phone-head" });
-  head.appendChild(el("strong", null, "Slot " + slotId));
-  const select = el("select");
-  staffOptions(select);
-  head.appendChild(select);
-  const reload = el("button", { type: "button", className: "ghost" }, "Reload");
-  const remove = el("button", { type: "button", className: "danger" }, "Remove");
-  head.appendChild(reload);
-  head.appendChild(remove);
-  const iframe = el("iframe", { title: "Slot " + slotId, src: "/slot/" + slotId + "/" });
-  wrap.appendChild(head);
-  wrap.appendChild(iframe);
-  reload.addEventListener("click", () => {
-    iframe.src = "/slot/" + slotId + "/?r=" + Date.now();
-  });
-  remove.addEventListener("click", () => {
-    wrap.remove();
-    const idx = phones.findIndex((p) => p.slotId === slotId);
-    if (idx >= 0) phones.splice(idx, 1);
-    phoneCount.textContent = phones.length + " phones";
-  });
-  select.addEventListener("change", async () => {
-    if (!select.value) return;
-    const res = await fetch("/rig-api/quick-login", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      credentials: "include",
-      body: JSON.stringify({ slotId, uid: select.value }),
+  addingPhone = true;
+  try {
+    const slotId = String(nextSlot++);
+    const wrap = el("article", { className: "phone", "data-slot-id": slotId });
+    const head = el("div", { className: "phone-head" });
+    head.appendChild(el("strong", null, "Slot " + slotId));
+    const select = el("select");
+    staffOptions(select);
+    head.appendChild(select);
+    const reload = el("button", { type: "button", className: "ghost" }, "Reload");
+    const remove = el("button", { type: "button", className: "danger" }, "Remove");
+    head.appendChild(reload);
+    head.appendChild(remove);
+    const iframe = el("iframe", { title: "Slot " + slotId, src: "/slot/" + slotId + "/", "data-slot-id": slotId });
+    wrap.appendChild(head);
+    wrap.appendChild(iframe);
+    const phone = { slotId, el: wrap, iframe, select, uid: "" };
+    reload.addEventListener("click", () => {
+      iframe.src = "/slot/" + slotId + "/?r=" + Date.now();
     });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      alert(body.message || "Quick login failed");
-      return;
+    remove.addEventListener("click", () => removePhone(slotId));
+    iframe.addEventListener("load", () => {
+      refreshPhoneIdentity(phone).then(() => renderThumbs()).catch((err) => {
+        console.error("rig_slot_identity_failed", slotId, err instanceof Error ? err.message : String(err));
+      });
+    });
+    select.addEventListener("change", async () => {
+      if (!select.value) {
+        phone.uid = "";
+        renderThumbs();
+        return;
+      }
+      const res = await fetch("/rig-api/quick-login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ slotId, uid: select.value }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        alert(body.message || "Quick login failed");
+        return;
+      }
+      phone.uid = select.value;
+      renderThumbs();
+      iframe.src = "/slot/" + slotId + "/?r=" + Date.now();
+    });
+    phoneGrid.appendChild(wrap);
+    phones.push(phone);
+    if (phones.length <= 2) {
+      if (!activeSlots.includes(slotId)) activeSlots.push(slotId);
+    } else if (activeSlots.length < 2) {
+      activeSlots.push(slotId);
+    } else {
+      activeSlots[1] = slotId;
     }
-    iframe.src = "/slot/" + slotId + "/?r=" + Date.now();
-  });
-  phoneGrid.appendChild(wrap);
-  phones.push({ slotId, el: wrap });
-  phoneCount.textContent = phones.length + " phones";
+    layoutPhones();
+  } finally {
+    addingPhone = false;
+  }
 }
 
 async function loadState() {
@@ -331,6 +535,7 @@ async function loadState() {
   applyState(state);
   gate.classList.add("hidden");
   workbench.classList.remove("hidden");
+  await refreshAllPhoneIdentities();
   return true;
 }
 
@@ -358,7 +563,10 @@ document.getElementById("login-form").addEventListener("submit", async (event) =
 });
 
 document.getElementById("logout-btn").addEventListener("click", async () => {
-  await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+  const res = await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+  if (!res.ok) {
+    console.error("rig_logout_failed", res.status);
+  }
   workbench.classList.add("hidden");
   gate.classList.remove("hidden");
 });
