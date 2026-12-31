@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MyOA Multi-User Test Rig</title>
+  <link rel="stylesheet" href="/rig/rig.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>MyOA Test Rig</h1>
+      <p class="sub">Multi-user mobile workbench · isolated staff sessions · live inventory and workflows</p>
+    </div>
+    <div class="top-actions">
+      <div class="lan-box">
+        <span>This PC</span>
+        <code id="local-url">…</code>
+        <span>LAN</span>
+        <code id="lan-url">…</code>
+      </div>
+      <button type="button" id="reset-btn" class="danger">Reset Test DB</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="phones-pane">
+      <div class="toolbar">
+        <button type="button" id="add-phone">+ Add Phone</button>
+        <button type="button" id="pack-4">4-Role Ops Pack</button>
+        <button type="button" id="pack-6">Full 6-Role Hotel Pack</button>
+        <span id="phone-count" class="muted"></span>
+      </div>
+      <div id="phone-grid" class="phone-grid"></div>
+    </section>
+
+    <aside class="monitor">
+      <div class="tabs">
+        <button type="button" class="tab active" data-tab="feed">What Just Happened</button>
+        <button type="button" class="tab" data-tab="inventory">Live Inventory</button>
+        <button type="button" class="tab" data-tab="workflows">Live Workflows</button>
+      </div>
+      <div id="tab-feed" class="tab-panel active">
+        <ol id="feed-list" class="feed"></ol>
+      </div>
+      <div id="tab-inventory" class="tab-panel">
+        <div id="inventory-view"></div>
+      </div>
+      <div id="tab-workflows" class="tab-panel">
+        <div id="workflow-view"></div>
+      </div>
+    </aside>
+  </main>
+  <script src="/rig/rig.js"></script>
+</body>
+</html>
