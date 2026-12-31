@@ -212,9 +212,9 @@ export type OtEligibility = "wage" | "manual" | "contract" | "no";
 export type OtGroupId = "all" | "ph-rest" | "rest-only";
 
 export const OT_TYPES: { id: OtType; label: string; short: string; desc: string }[] = [
-  { id: "after", label: "Standard / After-Shift OT", short: "Standard", desc: "Regular overtime on today or a past date" },
-  { id: "advance", label: "Advance / Planned OT", short: "Advance", desc: "Pre-planned overtime on a future date" },
-  { id: "emergency", label: "Emergency / Replacement Cover OT", short: "Emergency", desc: "Urgent cover replacing an absent colleague" },
+  { id: "after", label: "Standard", short: "Standard", desc: "Regular overtime on today or a past date" },
+  { id: "advance", label: "Planned", short: "Planned", desc: "Pre-planned overtime on a future date" },
+  { id: "emergency", label: "Emergency", short: "Emergency", desc: "Urgent cover replacing an absent colleague" },
 ];
 
 export const OT_DAY_RATES: Record<OtDayCode, { label: string; rate: number; badge: string }> = {
