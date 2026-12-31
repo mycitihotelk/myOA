@@ -10,6 +10,7 @@ import {
   nowShortTime,
 } from "../staffData";
 import { tr, tx } from "../i18nV33";
+import { SHOW_PUBLIC_HOLIDAYS_UI } from "../uiFlags";
 
 interface P {
   sa: StaffAppState;
@@ -85,6 +86,10 @@ function HolidayYearSelector({ list, years, year, onPick, scope }: { list: Holid
 
 /** Module 5A — Staff "Malaysia National Holidays" Screen (read-only, filtered by year) */
 export function MyHolidaysScreen({ sa }: P) {
+  if (!SHOW_PUBLIC_HOLIDAYS_UI) {
+    console.info("MyHolidaysScreen skipped: SHOW_PUBLIC_HOLIDAYS_UI is false");
+    return null;
+  }
   const list = sa.adminCfg.publicHolidays;
   const { years, year, setYear } = useHolidayYear(list);
   const shown = holidaysInYear(list, year);
@@ -122,6 +127,10 @@ async function reloadLiveHolidays(setSa: P["setSa"]) {
 }
 
 export function HolidayAdminPanel({ sa, setSa, staff, onToast }: P) {
+  if (!SHOW_PUBLIC_HOLIDAYS_UI) {
+    console.info("HolidayAdminPanel skipped: SHOW_PUBLIC_HOLIDAYS_UI is false");
+    return null;
+  }
   const list = sa.adminCfg.publicHolidays;
   const { years, year, setYear } = useHolidayYear(list);
   const shown = holidaysInYear(list, year);

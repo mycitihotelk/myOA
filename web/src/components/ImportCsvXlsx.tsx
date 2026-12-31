@@ -13,6 +13,7 @@ import {
   klDateOffset,
 } from "../staffData";
 import { isLiveServerMode } from "../apiClient";
+import { SHOW_PUBLIC_HOLIDAYS_UI } from "../uiFlags";
 
 export type ImportTemplateKey =
   | "leave_entitlements"
@@ -334,7 +335,8 @@ export function ImportCsvXlsx({ template, sa, setSa, staff, onToast, compact }: 
   const isFullScope = isEffectiveHm(staff.role, sa) || staff.role === "hr" || staff.role === "admin";
 
   const downloadTemplate = () => {
-    const sampleRows = isLiveServerMode() ? liveTemplateRows(template, sa) : spec.sampleRows;
+    const rawSampleRows = isLiveServerMode() ? liveTemplateRows(template, sa) : spec.sampleRows;
+    const sampleRows = template === "shifts_holidays" && !SHOW_PUBLIC_HOLIDAYS_UI ? rawSampleRows.filter((r) => r[0] !== "holiday") : rawSampleRows;
     const lines = [spec.headers.join(","), ...sampleRows.map((r) => r.map((v) => (v.includes(",") ? '"' + v + '"' : v)).join(","))];
     const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -429,6 +431,10 @@ export function ImportCsvXlsx({ template, sa, setSa, staff, onToast, compact }: 
         return { rowNo, summary: r.staffCode + " · " + r.name + " (" + r.departmentId + ")", valid: true, raw: r };
       }
       if (template === "shifts_holidays") {
+        if (!SHOW_PUBLIC_HOLIDAYS_UI && r.kind === "holiday") {
+          console.info("Holiday CSV row skipped: SHOW_PUBLIC_HOLIDAYS_UI is false", { rowNo, date: r.code_or_date });
+          return { rowNo, summary: r.code_or_date || r.name, valid: false, reason: "Holiday rows are hidden", raw: r };
+        }
         if (!["shift", "holiday"].includes(r.kind)) return { rowNo, summary: r.name, valid: false, reason: "kind must be shift or holiday", raw: r };
         if (!r.code_or_date || !r.name) return { rowNo, summary: r.code_or_date, valid: false, reason: "Missing code_or_date or name", raw: r };
         return { rowNo, summary: r.kind.toUpperCase() + " · " + r.code_or_date + " · " + r.name, valid: true, raw: r };
@@ -683,7 +689,7 @@ export function ImportCsvXlsx({ template, sa, setSa, staff, onToast, compact }: 
     <div className="box soft" style={{ marginTop: compact ? 8 : 0 }}>
       <div className="row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
         <div>
-          <strong className="small">{tx("CSV / Excel Import ·")} {spec.label}</strong>
+          <strong className="small">{tx("CSV / Excel Import ·")} {template === "shifts_holidays" && !SHOW_PUBLIC_HOLIDAYS_UI ? tx("Shifts Calendar") : spec.label}</strong>
           <div className="small" style={{ color: "#475569" }}>{tx("Required columns:")} <code>{spec.headers.join(", ")}</code></div>
         </div>
         <div className="row-start" style={{ flexWrap: "wrap", gap: 6 }}>

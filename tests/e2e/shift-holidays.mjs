@@ -39,6 +39,7 @@ export async function run(h) {
     allNetErrors,
     harvest,
   } = h;
+  const SHOW_PUBLIC_HOLIDAYS_UI = /export const SHOW_PUBLIC_HOLIDAYS_UI = true/.test(fs.readFileSync(path.join(WEB_SRC, "uiFlags.ts"), "utf8"));
 
 
 
@@ -255,6 +256,20 @@ export async function run(h) {
 // ==================== SECTION AL: SPLIT SHIFTS / PUBLIC HOLIDAYS TILES + HOLIDAY EDIT (GR-98) ====================
 {
   const SEC_AL = "Split Tiles & Holiday Edit (Sec AL)";
+  if (!SHOW_PUBLIC_HOLIDAYS_UI) {
+    const envHidden = await freshPage({ width: 390, height: 844 }, true);
+    const pgHidden = envHidden.page;
+    try {
+      await switchRole(pgHidden, "Irfan");
+      await clickTile(pgHidden, "Admin Settings");
+      const titlesHidden = (await pgHidden.locator("main.app-main [data-testid^='admin-settings-tile-'] strong").allInnerTexts()).map((t) => t.trim());
+      const hiddenTxt = await pgHidden.locator("main.app-main").innerText();
+      record(SEC_AL, "POS", "AL1: Admin Settings hides the Public Holidays tile and Malaysia National Holidays panel",
+        titlesHidden.includes("3. Shifts & Clock Rules") && !titlesHidden.some((t) => /Public Holidays/.test(t)) && !hiddenTxt.includes("Malaysia National Holidays") && (await pgHidden.locator("[data-testid='admin-settings-tile-holidays'], [data-admin-national-holidays='1']").count()) === 0,
+        "titles=" + JSON.stringify(titlesHidden));
+    } catch (err) { record(SEC_AL, "ERR", "Uncaught AL hidden", false, err.message.slice(0, 300)); }
+    await envHidden.ctx.close();
+  } else {
   const DIST_AL = WEB_DIST_PREFIX;
   const htmlAL = fs.readFileSync(DIST_AL + "index.html", "utf8");
   const jsAL = fs.readFileSync(DIST_AL + "app.js", "utf8");
@@ -463,5 +478,6 @@ export async function run(h) {
   record(SEC_AL, "POS", "AL10: Section AL flows have 0 console errors, 0 page errors, 0 horizontal overflows at 360px, 390px and 1280px (incl. modal cards)",
     errsAL.c.length === 0 && errsAL.p.length === 0 && errsAL.o.length === 0,
     "console=" + JSON.stringify(errsAL.c.slice(0, 4)) + " page=" + JSON.stringify(errsAL.p.slice(0, 3)) + " overflow=" + JSON.stringify(errsAL.o));
+  }
 }
 }

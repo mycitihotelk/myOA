@@ -39,6 +39,7 @@ export async function run(h) {
     allNetErrors,
     harvest,
   } = h;
+  const SHOW_PUBLIC_HOLIDAYS_UI = /export const SHOW_PUBLIC_HOLIDAYS_UI = true/.test(fs.readFileSync(path.join(WEB_SRC, "uiFlags.ts"), "utf8"));
 
 
 // ==================== SECTION AH: FLOOR LINEN STORES, DYNAMIC DISPATCH, END SHIFT & LIVE ROOM LABELS ====================
@@ -477,6 +478,21 @@ export async function run(h) {
 // ==================== SECTION AJ: PUBLIC HOLIDAYS BY YEAR (2026 / 2027 / 2028 SELECTOR) ====================
 {
   const SEC_AJ = "Holiday Year Selector (Sec AJ)";
+  if (!SHOW_PUBLIC_HOLIDAYS_UI) {
+    const envHidden = await freshPage({ width: 390, height: 844 }, true);
+    const pgHidden = envHidden.page;
+    try {
+      await switchRole(pgHidden, "Siti");
+      const staffHome = await bodyText(pgHidden);
+      await switchRole(pgHidden, "Irfan");
+      await clickTile(pgHidden, "Admin Settings");
+      const adminTxt = await bodyText(pgHidden);
+      record(SEC_AJ, "POS", "AJ1: Staff and Admin holiday year selectors stay hidden while SHOW_PUBLIC_HOLIDAYS_UI is false",
+        !staffHome.includes("Malaysia National Holidays") && (await pgHidden.locator("[data-national-holidays='1'], [data-admin-national-holidays='1'], [data-testid='admin-settings-tile-holidays']").count()) === 0 && !adminTxt.includes("Malaysia National Holidays") && !adminTxt.includes("4. Public Holidays"),
+        "staffTile=" + staffHome.includes("Malaysia National Holidays") + " adminTile=" + adminTxt.includes("4. Public Holidays"));
+    } catch (err) { record(SEC_AJ, "ERR", "Uncaught AJ hidden", false, err.message.slice(0, 300)); }
+    await envHidden.ctx.close();
+  } else {
   const DIST_AJ = WEB_DIST_PREFIX;
   const htmlAJ = fs.readFileSync(DIST_AJ + "index.html", "utf8");
   const jsAJ = fs.readFileSync(DIST_AJ + "app.js", "utf8");
@@ -663,5 +679,6 @@ export async function run(h) {
   record(SEC_AJ, "POS", "AJ5: Section AJ flows have 0 console errors, 0 page errors, 0 horizontal overflows",
     errsAJ.c.length === 0 && errsAJ.p.length === 0 && errsAJ.o.length === 0,
     "console=" + JSON.stringify(errsAJ.c.slice(0, 4)) + " page=" + JSON.stringify(errsAJ.p.slice(0, 3)) + " overflow=" + JSON.stringify(errsAJ.o));
+  }
 }
 }

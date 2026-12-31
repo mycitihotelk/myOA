@@ -24,6 +24,7 @@ import {
 import { tr, tx } from "../i18nV33";
 import { apiDownloadOperationalHoursCsv, apiExportBackup, apiGetOperationalHoursReport, apiGetSettings, isLiveServerMode } from "../apiClient";
 import { cutoffPeriod, DEFAULT_OT_CUTOFF, DEFAULT_SALARY_CUTOFF, isPayrollTaggedLeaveType, payrollMonthForLeave } from "../payrollCutoff";
+import { SHOW_PUBLIC_HOLIDAYS_UI, rosterShiftDisplay } from "../uiFlags";
 
 interface Props {
   sa: StaffAppState;
@@ -85,7 +86,7 @@ export function MyPerformanceCard({ sa, staff }: { sa: StaffAppState; staff: Sta
             <span className="pill p-purple">{tx("Early-Out:")} {earlyOut}</span>
             <span className="pill p-red">{tx("Absent:")} {absent}</span>
             <span className="pill p-blue">{tx("Leave:")} {leave}</span>
-            <span className="pill p-purple">{tx("Holiday:")} {holiday}</span>
+            {SHOW_PUBLIC_HOLIDAYS_UI && <span className="pill p-purple">{tx("Holiday:")} {holiday}</span>}
             {notStarted > 0 && <span className="pill p-grey">{tx("Not Started (NS):")} {notStarted}</span>}
           </div>
           <div className="small" style={{ marginTop: 6 }}>{tx("Exact period attendance breakdown (")}{myRoster.length} {tx("roster days).")}</div>
@@ -94,10 +95,10 @@ export function MyPerformanceCard({ sa, staff }: { sa: StaffAppState; staff: Sta
       {myRoster.slice(0, 14).map((d) => {
         const isNs = !!(me.attendanceStartsFrom && d.date < me.attendanceStartsFrom);
         const isPh = isStaffPublicHoliday(me, d.date, sa).isPh;
-        const badge = isNs ? "NS" : isPh ? "PH" : d.kind;
+        const badge = isNs ? "NS" : isPh ? (SHOW_PUBLIC_HOLIDAYS_UI ? "PH" : "off") : d.kind;
         return (
           <div key={d.date} className="row" style={{ padding: "5px 0", borderBottom: "1px solid #e2e8f0" }}>
-            <span className="small"><strong>{d.label}</strong> ({d.date}) · {d.shift}</span>
+            <span className="small"><strong>{d.label}</strong> ({d.date}) · {rosterShiftDisplay(d.kind, d.shift)}</span>
             <span className={"pill " + (badge === "work" ? "p-green" : badge === "PH" ? "p-purple" : badge === "leave" ? "p-amber" : "p-grey")}>{badge}</span>
           </div>
         );
@@ -639,7 +640,7 @@ export function ReportsHubScreen({ sa, setSa, state, staff, onToast }: Props) {
                     <th>{tx("Staff")}</th>
                     <th>{tx("Normal/Off 1.5x (App / Clk)")}</th>
                     <th>{tx("Rest 2.0x (App / Clk)")}</th>
-                    <th>{tx("PH 3.0x (App / Clk)")}</th>
+                    <th>{tx(SHOW_PUBLIC_HOLIDAYS_UI ? "PH 3.0x (App / Clk)" : "3.0x (App / Clk)")}</th>
                   </tr>
                 </thead>
                 <tbody>

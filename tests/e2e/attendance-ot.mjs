@@ -39,6 +39,7 @@ export async function run(h) {
     allNetErrors,
     harvest,
   } = h;
+  const SHOW_PUBLIC_HOLIDAYS_UI = /export const SHOW_PUBLIC_HOLIDAYS_UI = true/.test(fs.readFileSync(path.join(WEB_SRC, "uiFlags.ts"), "utf8"));
 
 
 
@@ -91,7 +92,7 @@ try {
   await page.locator("input[placeholder*='Explain why overtime']").fill("Christmas full-house turndown cover");
   await page.locator("button").filter({ hasText: /^Submit Overtime Request/ }).click(); await page.waitForTimeout(250);
   const afterApplyTxt = await bodyText(page);
-  const sitiPending = afterApplyTxt.includes("Christmas full-house turndown cover") && afterApplyTxt.includes("Pending HOD") && afterApplyTxt.includes("Public Holiday") && afterApplyTxt.includes("3.0x");
+  const sitiPending = afterApplyTxt.includes("Christmas full-house turndown cover") && afterApplyTxt.includes("Pending HOD") && (SHOW_PUBLIC_HOLIDAYS_UI ? afterApplyTxt.includes("Public Holiday") : !afterApplyTxt.includes("Public Holiday")) && afterApplyTxt.includes("3.0x");
   record("Attendance v33 OT", "POS", "Staff (Siti) submits Advance Public Holiday OT (3.0x) -> appears in My Requests as Pending HOD", sitiPending);
 
   // G5. NEG: Overlapping existing OT on 2026-12-25 (20:00–23:00) is blocked
@@ -313,17 +314,29 @@ try {
 
   // H7. Module 5 — Multi-Calendar Public Holidays (Copy Next Year, Bulk-Assign, Move Holiday) & Staff My Holidays
   await switchRole(page, "Siti");
-  await clickTile(page, "Malaysia National Holidays");
-  const staffHolTxt = await bodyText(page);
-  const staffSeesHol = staffHolTxt.includes("Malaysia National Holidays") && staffHolTxt.includes("Christmas Day") && !staffHolTxt.includes("Personal Moved Holidays") && !staffHolTxt.includes("Assigned Calendar");
-  await switchRole(page, "Harvinder");
-  await clickTile(page, "Admin Settings");
-  const holCard = page.locator("[data-testid='admin-settings-tile-holidays']").first();
-  await holCard.locator("button", { hasText: "Open Wizard" }).click(); await page.waitForTimeout(200);
-  const mgrHolTxt = await bodyText(page);
-  const mgrHolOk = mgrHolTxt.includes("Malaysia National Holidays") && mgrHolTxt.includes("Christmas Day");
-  record("Attendance v33 Parity", "POS", "H7: Malaysia National Holidays is a static read-only Admin list, and Admin can manage that list", staffSeesHol && mgrHolOk, "staff=" + staffSeesHol + " mgr=" + mgrHolOk);
-  await page.locator("button", { hasText: "Close Wizard" }).click(); await page.waitForTimeout(150);
+  await goHome(page);
+  const staffHomeHol = await bodyText(page);
+  let staffSeesHol = false;
+  let mgrHolOk = false;
+  if (!SHOW_PUBLIC_HOLIDAYS_UI) {
+    staffSeesHol = !staffHomeHol.includes("Malaysia National Holidays") && (await page.locator("[data-national-holidays]").count()) === 0;
+    await switchRole(page, "Harvinder");
+    await clickTile(page, "Admin Settings");
+    const adminHolTxt = await bodyText(page);
+    mgrHolOk = (await page.locator("[data-testid='admin-settings-tile-holidays']").count()) === 0 && !adminHolTxt.includes("Malaysia National Holidays") && !adminHolTxt.includes("4. Public Holidays");
+  } else {
+    await clickTile(page, "Malaysia National Holidays");
+    const staffHolTxt = await bodyText(page);
+    staffSeesHol = staffHolTxt.includes("Malaysia National Holidays") && staffHolTxt.includes("Christmas Day") && !staffHolTxt.includes("Personal Moved Holidays") && !staffHolTxt.includes("Assigned Calendar");
+    await switchRole(page, "Harvinder");
+    await clickTile(page, "Admin Settings");
+    const holCard = page.locator("[data-testid='admin-settings-tile-holidays']").first();
+    await holCard.locator("button", { hasText: "Open Wizard" }).click(); await page.waitForTimeout(200);
+    const mgrHolTxt = await bodyText(page);
+    mgrHolOk = mgrHolTxt.includes("Malaysia National Holidays") && mgrHolTxt.includes("Christmas Day");
+    await page.locator("button", { hasText: "Close Wizard" }).click(); await page.waitForTimeout(150);
+  }
+  record("Attendance v33 Parity", "POS", SHOW_PUBLIC_HOLIDAYS_UI ? "H7: Malaysia National Holidays is a static read-only Admin list, and Admin can manage that list" : "H7: Malaysia National Holidays UI is hidden for staff and Admin", staffSeesHol && mgrHolOk, "staff=" + staffSeesHol + " mgr=" + mgrHolOk);
 
   // H8. Module 6 & 7D — Onboarding Invite Links, Password Reset, Attendance Start Date, Clock Failure Log, v33 Policy & D1 Backup
   await switchRole(page, "Irfan");
@@ -399,10 +412,12 @@ try {
   // H11. Zero overflow at 360x800, 390x844 & 1280x800 + zero internal audit codes on new screens
   await page.setViewportSize({ width: 360, height: 800 }); await page.waitForTimeout(100);
   await goHome(page);
-  await clickTile(page, "Malaysia National Holidays");
   const ovArrH = [];
-  await checkOverflow(page, "v33-Holidays-360", ovArrH);
-  await goHome(page);
+  if (SHOW_PUBLIC_HOLIDAYS_UI) {
+    await clickTile(page, "Malaysia National Holidays");
+    await checkOverflow(page, "v33-Holidays-360", ovArrH);
+    await goHome(page);
+  }
   await clickTile(page, "Announcements");
   await checkOverflow(page, "v33-Announce-360", ovArrH);
   const leakH = /\((WG|HTML|MA|CLASH|INT|WIZ|SIM|ROLE|F)-\d+|\b(WG|HTML|MA|CLASH|INT|WIZ|SIM|ROLE)-\d+\b|\bD31\b/i.test(await bodyText(page));
@@ -422,12 +437,17 @@ try {
   // I1. Unified Public Holidays: moving a staff holiday flips OT 3.0x auto-detection on BOTH old & new dates + Register PH badge
   await switchRole(page, "Harvinder");
   await clickTile(page, "Admin Settings");
-  const holAdminCard = page.locator("[data-testid='admin-settings-tile-holidays']").first();
-  await holAdminCard.locator("button", { hasText: "Open Wizard" }).click(); await page.waitForTimeout(200);
-  // Move Amir (att-0005) Christmas 2026-12-25 -> 2026-12-29 from Admin
-  const adminHolTxt = await bodyText(page);
-  const noMove = !adminHolTxt.includes("Move a staff holiday for overtime") && (await page.locator("button", { hasText: "Save Moved Holiday" }).count()) === 0;
-  await page.locator("button", { hasText: "Close Wizard" }).click(); await page.waitForTimeout(150);
+  let noMove = false;
+  if (!SHOW_PUBLIC_HOLIDAYS_UI) {
+    const adminHolHiddenTxt = await bodyText(page);
+    noMove = (await page.locator("[data-testid='admin-settings-tile-holidays']").count()) === 0 && !adminHolHiddenTxt.includes("Move a staff holiday for overtime") && (await page.locator("button", { hasText: "Save Moved Holiday" }).count()) === 0;
+  } else {
+    const holAdminCard = page.locator("[data-testid='admin-settings-tile-holidays']").first();
+    await holAdminCard.locator("button", { hasText: "Open Wizard" }).click(); await page.waitForTimeout(200);
+    const adminHolTxt = await bodyText(page);
+    noMove = !adminHolTxt.includes("Move a staff holiday for overtime") && (await page.locator("button", { hasText: "Save Moved Holiday" }).count()) === 0;
+    await page.locator("button", { hasText: "Close Wizard" }).click(); await page.waitForTimeout(150);
+  }
   await switchRole(page, "Amir");
   await clickTile(page, "Overtime");
   const submitAmirOt = async (date, reason) => {
@@ -441,8 +461,8 @@ try {
   };
   const xmasCardI = await submitAmirOt("2026-12-25", "I1 christmas auto rate");
   const movedCardI = await submitAmirOt("2026-12-29", "I1 moved date auto rate");
-  const oldDateRate = /Public Holiday/.test(xmasCardI) && /3\.0x/.test(xmasCardI) ? "P" : "?";
-  const newDateRate = /Public Holiday/.test(movedCardI) ? "P" : "auto";
+  const oldDateRate = (SHOW_PUBLIC_HOLIDAYS_UI ? /Public Holiday/.test(xmasCardI) : true) && /3\.0x/.test(xmasCardI) ? "P" : "?";
+  const newDateRate = (SHOW_PUBLIC_HOLIDAYS_UI ? /Public Holiday/.test(movedCardI) : /3\.0x/.test(movedCardI)) ? "P" : "auto";
   record("Audit Hardening (Sec I)", "POS", "I1: OT public-holiday detection uses the static Malaysia National Holidays list, with no personal moved-holiday override", noMove && oldDateRate === "P" && newDateRate !== "P", "noMove=" + noMove + " old=" + oldDateRate + " new=" + newDateRate + " xmas=" + JSON.stringify(xmasCardI.slice(0, 160)));
 
   // I2. Live v33 Policy Settings: warnOver12h ON vs OFF, lateGraceMinutes & overdueMinutes on Live Board

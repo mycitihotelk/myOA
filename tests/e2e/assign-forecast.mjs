@@ -39,6 +39,7 @@ export async function run(h) {
     allNetErrors,
     harvest,
   } = h;
+  const SHOW_PUBLIC_HOLIDAYS_UI = /export const SHOW_PUBLIC_HOLIDAYS_UI = true/.test(fs.readFileSync(path.join(WEB_SRC, "uiFlags.ts"), "utf8"));
 
 
 
@@ -335,7 +336,7 @@ export async function run(h) {
       await page.screenshot({ path: path.join(SCREENSHOT_DIR, "ap-users-" + w + ".png"), fullPage: false }).catch(() => {});
 
       // Other wide admin tables
-      for (const [label, tile, sel] of [["Shifts Management", "3. Shifts & Clock", "[data-testid='shifts-table']"], ["Inventory", "9. Inventory", "table.inventory-card-table"], ["Public Holidays", "4. Public Holidays", "[data-testid='admin-public-holidays-section']"]]) {
+      for (const [label, tile, sel] of [["Shifts Management", "3. Shifts & Clock", "[data-testid='shifts-table']"], ["Inventory", "9. Inventory", "table.inventory-card-table"], ...(SHOW_PUBLIC_HOLIDAYS_UI ? [["Public Holidays", "4. Public Holidays", "[data-testid='admin-public-holidays-section']"]] : [])]) {
         await apOpenAdminTile(page, tile);
         const dd = label === "Public Holidays" ? await page.evaluate(() => {
           const sec = document.querySelector("[data-testid='admin-public-holidays-section']");
@@ -367,7 +368,7 @@ export async function run(h) {
     await personalBtn.click(); await page.waitForTimeout(200);
     results.push(["Personal hub", await wsCount(page)]);
     await apOverflow(page, label + " personal hub");
-    for (const t of ["Shift & Roster", "Overtime (OT)", "Leave Application and Status", "My Performance", "Malaysia National Holidays"]) {
+    for (const t of ["Shift & Roster", "Overtime (OT)", "Leave Application and Status", "My Performance", ...(SHOW_PUBLIC_HOLIDAYS_UI ? ["Malaysia National Holidays"] : [])]) {
       await personalBtn.click(); await page.waitForTimeout(150);
       const tile = page.locator("main.app-main .tile-card").filter({ hasText: t }).first();
       if ((await tile.count()) === 0) { results.push([t, "no-tile"]); continue; }
@@ -394,7 +395,7 @@ export async function run(h) {
     if ((await gr.count()) > 0) { await gr.click(); await page.waitForTimeout(250); results.push(["Guest Requests (from Personal)", await wsCount(page)]); }
     const bad = results.filter(([, c]) => c !== 0 && c !== "no-tile");
     const visited = results.filter(([, c]) => c !== "no-tile").length;
-    return { ok: bad.length === 0 && visited >= 6, detail: "visited=" + visited + " " + results.map(([a, c]) => a + "=" + c).join("; ") + (bad.length ? " BAD=" + JSON.stringify(bad) : "") };
+    return { ok: bad.length === 0 && visited >= (SHOW_PUBLIC_HOLIDAYS_UI ? 6 : 5), detail: "visited=" + visited + " " + results.map(([a, c]) => a + "=" + c).join("; ") + (bad.length ? " BAD=" + JSON.stringify(bad) : "") };
   }
 
   for (const w of [390, 1280]) {
