@@ -68,6 +68,7 @@ runSuite(
 
 const repoRoot = root;
 runSuite("end-shift UI", "node", ["tests/end-shift-check-ui.test.mjs"], repoRoot);
+runSuite("add new user modal", "node", ["tests/add-new-user-modal.test.mjs"], repoRoot);
 runSuite("camera", "node", ["tests/production-photo-capture.test.mjs"], repoRoot);
 runSuite("room photos", "node", ["tests/room-photo-persistence.test.mjs"], repoRoot);
 runSuite("i18n", "node", ["tests/i18n-completeness.test.mjs"], repoRoot);

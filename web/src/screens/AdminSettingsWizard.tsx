@@ -1,5 +1,5 @@
 import { registerTranslationPack, tx } from "../i18nV33";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ASSIGNABLE_ROLE_META,
   AssignableRole,
@@ -889,6 +889,9 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
   const [newStaffAl, setNewStaffAl] = useState("14");
   const [newStaffMl, setNewStaffMl] = useState("98");
   const [newStaffPl, setNewStaffPl] = useState("7");
+  const [addUserOpen, setAddUserOpen] = useState(false);
+  const [addUserError, setAddUserError] = useState("");
+  const addUserBusyRef = useRef(false);
   const [editingRolesUid, setEditingRolesUid] = useState<string | null>(null);
   const [editingRolesDraft, setEditingRolesDraft] = useState<AssignableRole[]>([]);
   const [nicknameDrafts, setNicknameDrafts] = useState<Record<string, string>>({});
@@ -945,6 +948,20 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
     setDraft((prev) => updater(prev));
     setDirty(true);
   };
+
+  const closeAddUserModal = () => {
+    setAddUserOpen(false);
+    setAddUserError("");
+  };
+
+  useEffect(() => {
+    if (!addUserOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeAddUserModal();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [addUserOpen]);
 
   if (!allowed) {
     return (
@@ -1257,7 +1274,33 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
               {draft.supervisorCanCreateOt ? tx("ON (Conflict!)") : tx("OFF (Locked)")}
             </button>
           </div>
-          <strong className="small">{tx("Staff / Users Directory (v33")} <code>{tx("users")}</code> {tx("· Assignable Multi-Roles & Per-Staff Flags)")}</strong>
+          <div className="row" style={{ marginBottom: 8 }}>
+            <strong className="small">{tx("Staff / Users Directory (v33")} <code>{tx("users")}</code> {tx("· Assignable Multi-Roles & Per-Staff Flags)")}</strong>
+            <button
+              type="button"
+              className="pill p-blue"
+              style={{ border: 0, cursor: "pointer" }}
+              data-testid="add-new-user-pill"
+              onClick={() => { setAddUserError(""); setAddUserOpen(true); }}
+            >
+              {tx("Add New User")}
+            </button>
+          </div>
+          {addUserOpen && (
+            <div
+              className="modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-label={tx("Add New User")}
+              data-testid="add-new-user-modal"
+              style={{ zIndex: 1100 }}
+              onClick={(e) => { if (e.target === e.currentTarget) closeAddUserModal(); }}
+            >
+              <div className="modal-card" data-testid="add-new-user-form" onClick={(e) => e.stopPropagation()}>
+                <div className="row" style={{ marginBottom: 8 }}>
+                  <strong className="small">{tx("Add New User")}</strong>
+                  <button type="button" className="btn grey sm" aria-label={tx("Close")} data-testid="add-new-user-close" onClick={closeAddUserModal}>✕</button>
+                </div>
           <div className="grid-2" style={{ gap: 6, marginTop: 6, marginBottom: 6 }}>
             <input className="inp" placeholder={isLiveServerMode() ? tx("Staff Code (0001)") : tx("Staff Code (e.g. MC-0025)")} value={newStaffCode} onChange={(e) => setNewStaffCode(e.target.value)} />
             <input className="inp" placeholder={tx("Full Name")} value={newStaffName} onChange={(e) => setNewStaffName(e.target.value)} />
@@ -1309,10 +1352,24 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
               })}
             </div>
           </div>
+          {addUserError && <div className="small" data-testid="add-new-user-error" style={{ color: "#b91c1c", marginBottom: 8 }}>{addUserError}</div>}
+          <div className="row-start" style={{ gap: 6 }}>
           <button
             className="btn blue sm"
+            data-testid="add-new-user-submit"
             disabled={!newStaffCode.trim() || !newStaffName.trim() || newStaffRoles.length === 0}
             onClick={ () => {
+              if (addUserBusyRef.current) {
+                console.error("admin.add_user_skipped", "submit already in progress");
+                return;
+              }
+              if (!newStaffCode.trim() || !newStaffName.trim() || newStaffRoles.length === 0) {
+                console.error("admin.add_user_skipped", "missing staff code, name, or roles");
+                setAddUserError("Staff code, full name, and at least one role are required");
+                return;
+              }
+              addUserBusyRef.current = true;
+              try {
               const uid = "att-man-" + Date.now();
               const nick = newStaffNickname.trim();
               const primaryMeta = getAssignableRoleMeta(newStaffRoles[0]);
@@ -1344,10 +1401,24 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
               setNewStaffNickname("");
               setNewStaffRoles(["hk_staff"]);
               onToast("Added staff member with assigned role(s)");
+              setAddUserError("");
+              setAddUserOpen(false);
+              } catch (err) {
+                const message = err instanceof Error ? err.message : "Error";
+                console.error("admin.add_user_failed", message);
+                setAddUserError(message);
+              } finally {
+                addUserBusyRef.current = false;
+              }
             }}
           >
             {tx("+ Add Staff Manually")}
           </button>
+            <button type="button" className="btn grey sm" data-testid="add-new-user-cancel" onClick={closeAddUserModal}>{tx("Cancel")}</button>
+          </div>
+              </div>
+            </div>
+          )}
           {pendingDeleteUid && (() => {
             const target = sa.people.find((x) => x.id === pendingDeleteUid);
             if (!target) return null;
