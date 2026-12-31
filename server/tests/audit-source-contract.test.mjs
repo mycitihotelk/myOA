@@ -1,10 +1,9 @@
-// Source-contract checks. Not runtime UI checks. Assertions are explicit and are
-// meant to catch preview-only state/test fixtures that remain in live build.
 import fs from 'node:fs';import path from 'node:path';
-const root=path.resolve(process.argv[2]||'.'),out=process.argv[3]||'source-contract-results.json';
+import {fileURLToPath} from 'node:url';
+const root=path.resolve(process.argv[2]||path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..')),out=process.argv[3]||'source-contract-results.json';
 const read=x=>fs.readFileSync(path.join(root,x),'utf8');
-const app=read('myoa/web/src/App.tsx'), ac=read('myoa/web/src/screens/AttendanceScreens.tsx'), ap=read('myoa/web/src/apiClient.ts'), rp=read('myoa/web/src/screens/ReportsAndAuditScreens.tsx'), imp=read('myoa/web/src/components/ImportCsvXlsx.tsx'), rs=read('myoa/server/src/router.ts'), build=read('myoa/web/build.mjs'), pkg=JSON.parse(read('myoa/web/package.json')), pms=read('myoa/server/windows-sync/MyCiti-Integrated-PMS-Sync.ps1');
-const ss=fs.readdirSync(path.join(root,'myoa/web/src/screens')).filter(f=>f.endsWith('.tsx')).map(f=>read('myoa/web/src/screens/'+f)).join('\n');
+const app=read('web/src/App.tsx'), ac=read('web/src/screens/AttendanceScreens.tsx'), ap=read('web/src/apiClient.ts'), rp=read('web/src/screens/ReportsAndAuditScreens.tsx'), imp=read('web/src/components/ImportCsvXlsx.tsx'), rs=read('server/src/router.ts'), build=read('web/build.mjs'), pkg=JSON.parse(read('web/package.json')), pms=read('server/windows-sync/MyCiti-Integrated-PMS-Sync.ps1');
+const ss=fs.readdirSync(path.join(root,'web/src/screens')).filter(f=>f.endsWith('.tsx')).map(f=>read('web/src/screens/'+f)).join('\n');
 const web=app+'\n'+ss+'\n'+imp;
 const results=[];
 function t(area,name,expected,actual,evidence){results.push({id:'S'+String(results.length+1).padStart(2,'0'),area,name,expected,actual,status:JSON.stringify(expected)===JSON.stringify(actual)?'PASS':'FAIL',evidence})}
@@ -16,7 +15,6 @@ t('Live data','Current staff uses live UID, not role sample fallback',true,/cons
 t('Live data','Attendance UI consumes authoritative ledger response',true,/const\s+\w+\s*=\s*await apiClock\(/.test(ac),'AttendanceScreens.tsx:197');
 t('Live dates','Attendance not pinned to synthetic date',false,/const todayKl\s*=\s*"2026-12-20"/.test(ac),'AttendanceScreens.tsx:153,560');
 for(const [area,route] of [['Rooms','/api/rooms'],['OT','/api/ot'],['Leave','/api/leave'],['Roster','/api/rosters'],['Notifications','/api/notifications'],['Backup','/api/backup'],['Sync','/api/sync'],['Operational reports','/api/reports/operational-hours']]){
- // API client routes alone aren't enough: require a corresponding call in screen/app.
  const escaped=route.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
  const direct=new RegExp('["\x27`]+(?:[^"\x27`]*?)'+escaped+'(?:["\x27`/?]|$)').test(web);
  const re=/export async function (api\w+)\([\s\S]*?(?=\nexport (?:async )?function|$)/g;

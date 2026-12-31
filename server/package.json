@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node tests/myoa-backend.test.mjs",
+    "test": "node --experimental-strip-types tests/myoa-backend.test.mjs",
+    "test:skyshot": "node --experimental-strip-types tests/skyshot-integration.test.mjs",
     "dev": "node src/local-server.ts"
   },
   "devDependencies": {
