@@ -18,11 +18,12 @@ export const TEST_RIG_HTML = `<!DOCTYPE html>
     button { border: 0; background: var(--pri); color: white; border-radius: 8px; padding: 8px 12px; cursor: pointer; font-weight: 600; }
     button.ghost { background: #334155; }
     button.danger { background: var(--danger); }
-    input { border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+    input, select { border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
     .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 360px); gap: 12px; padding: 12px; }
     .phones-pane, .monitor, .gate { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-width: 0; }
     .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
-    .phone-thumbs { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; flex: 1 1 240px; min-width: 0; }
+    .phone-thumbs { display: flex; gap: 8px; align-items: stretch; flex-wrap: nowrap; flex: 1 1 240px; min-width: 0; overflow-x: auto; }
+    #add-phone-staff { min-width: 180px; max-width: 280px; }
     .phone-thumb { display: flex; gap: 8px; align-items: center; background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 10px; padding: 6px 8px; cursor: pointer; max-width: 220px; }
     .phone-thumb.active { border-color: var(--pri); background: #0f172a; }
     .phone-thumb-preview { width: 28px; height: 48px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); flex: 0 0 auto; }
@@ -32,9 +33,10 @@ export const TEST_RIG_HTML = `<!DOCTYPE html>
     .phone-thumb-role { font-size: 11px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .phone-thumb-remove { background: var(--danger); padding: 2px 7px; border-radius: 6px; flex: 0 0 auto; }
     .phone-grid { display: flex; gap: 12px; position: relative; overflow: hidden; padding-bottom: 8px; min-width: 0; }
-    .phone { width: calc((100% - 12px) / 2); max-width: 390px; flex: 1 1 0; min-width: 0; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: #0f172a; }
+    .phone { width: calc((100% - 24px) / 3); max-width: 390px; flex: 1 1 0; min-width: 0; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: #0f172a; }
     .phone-active[data-stage="0"] { order: 0; }
     .phone-active[data-stage="1"] { order: 1; }
+    .phone-active[data-stage="2"] { order: 2; }
     .phone-parked { position: absolute; left: -12000px; top: 0; width: 390px; max-width: 390px; flex: 0 0 390px; visibility: hidden; pointer-events: none; order: 9; }
     .phone-head { display: flex; gap: 6px; align-items: center; padding: 8px; background: #1e293b; color: #e2e8f0; min-width: 0; }
     .phone-head strong { flex: 0 0 auto; }
@@ -88,7 +90,8 @@ export const TEST_RIG_HTML = `<!DOCTYPE html>
       <section class="phones-pane">
         <div class="toolbar">
           <button type="button" id="add-phone">+ Add Phone</button>
-          <div id="phone-thumbs" class="phone-thumbs"></div>
+          <select id="add-phone-staff"><option value="">Manual login</option></select>
+          <div id="phone-thumbs" class="phone-thumbs hidden"></div>
           <span id="phone-count" class="muted"></span>
         </div>
         <div id="phone-grid" class="phone-grid"></div>
@@ -129,8 +132,11 @@ let nextSlot = 1;
 let lastEventId = 0;
 let feedItems = [];
 let addingPhone = false;
+let lastStaffSignature = "";
+let lastThumbSignature = "";
 const phones = [];
 const activeSlots = [];
+const ACTIVE_SLOT_LIMIT = 3;
 
 function el(tag, attrs, text) {
   const node = document.createElement(tag);
@@ -300,12 +306,50 @@ function applyState(state) {
   if (typeof state.lastEventId === "number") lastEventId = state.lastEventId;
 }
 
+function staffSignature(list) {
+  return (list || []).map((s) => [s.uid, s.nickname, s.name, s.role, s.department].map((v) => String(v || "")).join("|")).join(";");
+}
+
+function sortedStaff() {
+  return [...staff].sort((a, b) => {
+    const left = String(a.nickname || a.name || "");
+    const right = String(b.nickname || b.name || "");
+    const byNick = left.localeCompare(right);
+    if (byNick) return byNick;
+    return String(a.name || "").localeCompare(String(b.name || ""));
+  });
+}
+
 function staffOptions(select) {
   clear(select);
   select.appendChild(el("option", { value: "" }, "Manual login"));
-  for (const s of staff) {
+  for (const s of sortedStaff()) {
     select.appendChild(el("option", { value: s.uid }, (s.nickname || s.name) + " · " + s.role + " · " + (s.department || "")));
   }
+}
+
+function rebuildStaffSelect(select, signature) {
+  if (!select) {
+    console.error("rig_staff_select_missing", "staff select node is missing");
+    return;
+  }
+  if (document.activeElement === select) {
+    console.error("rig_staff_select_skipped", select.id || "slot-select", "select is focused");
+    return;
+  }
+  if (select.dataset.staffSig === signature && lastStaffSignature === signature) {
+    console.error("rig_staff_select_skipped", select.id || "slot-select", "staff signature unchanged");
+    return;
+  }
+  if (select.dataset.staffSig === signature) {
+    console.error("rig_staff_select_skipped", select.id || "slot-select", "select signature already matches current staff");
+    return;
+  }
+  const current = select.value;
+  staffOptions(select);
+  if (current && Array.from(select.options).some((o) => o.value === current)) select.value = current;
+  else select.value = "";
+  select.dataset.staffSig = signature;
 }
 
 function findPhone(slotId) {
@@ -314,25 +358,49 @@ function findPhone(slotId) {
 
 function fillActiveSlots() {
   for (const phone of phones) {
-    if (activeSlots.length >= 2) break;
+    if (activeSlots.length >= ACTIVE_SLOT_LIMIT) break;
     if (!activeSlots.includes(phone.slotId)) activeSlots.push(phone.slotId);
   }
 }
 
+function parkedPhones() {
+  return phones.filter((phone) => !activeSlots.includes(phone.slotId));
+}
+
+function thumbSignature() {
+  return parkedPhones().map((phone) => {
+    const identity = phoneIdentity(phone);
+    return [phone.slotId, identity.name, identity.roleLine].join("|");
+  }).join(";") + "#n=" + phones.length + "#a=" + activeSlots.join(",");
+}
+
 function renderThumbs() {
-  clear(phoneThumbs);
-  if (phones.length <= 2) {
-    phoneThumbs.classList.add("hidden");
+  const parked = parkedPhones();
+  if (phones.length <= ACTIVE_SLOT_LIMIT || !parked.length) {
+    if (phoneThumbs.childNodes.length || !phoneThumbs.classList.contains("hidden") || lastThumbSignature) {
+      clear(phoneThumbs);
+      phoneThumbs.classList.add("hidden");
+      lastThumbSignature = "";
+    } else {
+      console.error("rig_thumbs_skipped", "no parked phones to render");
+    }
     return;
   }
+  const signature = thumbSignature();
+  if (signature === lastThumbSignature && phoneThumbs.childNodes.length === parked.length) {
+    console.error("rig_thumbs_skipped", "thumbnail signature unchanged");
+    phoneThumbs.classList.remove("hidden");
+    return;
+  }
+  lastThumbSignature = signature;
+  clear(phoneThumbs);
   phoneThumbs.classList.remove("hidden");
-  for (const phone of phones) {
+  for (const phone of parked) {
     const identity = phoneIdentity(phone);
-    const active = activeSlots.includes(phone.slotId);
     const thumb = el("div", {
-      className: "phone-thumb" + (active ? " active" : ""),
+      className: "phone-thumb",
       "data-slot-id": phone.slotId,
-      "data-active": active ? "true" : "false",
+      "data-active": "false",
       role: "button",
       tabindex: "0",
     });
@@ -386,10 +454,10 @@ function activateSlot(slotId) {
     console.error("rig_activate_skipped", slotId, "already on the active stage");
     return;
   }
-  if (activeSlots.length < 2) {
+  if (activeSlots.length < ACTIVE_SLOT_LIMIT) {
     activeSlots.push(slotId);
   } else {
-    activeSlots[1] = slotId;
+    activeSlots[ACTIVE_SLOT_LIMIT - 1] = slotId;
   }
   layoutPhones();
 }
@@ -410,12 +478,13 @@ function removePhone(slotId) {
 }
 
 function refreshStaffSelects() {
+  const signature = staffSignature(staff);
+  const addSelect = document.getElementById("add-phone-staff");
+  rebuildStaffSelect(addSelect, signature);
   for (const phone of phones) {
-    const select = phone.select;
-    const current = select.value;
-    staffOptions(select);
-    select.value = current;
+    rebuildStaffSelect(phone.select, signature);
   }
+  lastStaffSignature = signature;
   renderThumbs();
 }
 
@@ -448,7 +517,29 @@ async function refreshAllPhoneIdentities() {
   renderThumbs();
 }
 
-function addPhone() {
+async function quickLoginPhone(phone, uid) {
+  const res = await fetch("/rig-api/quick-login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ slotId: phone.slotId, uid }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch((err) => {
+      console.error("rig_quick_login_json_failed", phone.slotId, err instanceof Error ? err.message : String(err));
+      return {};
+    });
+    alert(body.message || "Quick login failed");
+    return false;
+  }
+  phone.uid = uid;
+  if (phone.select) phone.select.value = uid;
+  renderThumbs();
+  phone.iframe.src = "/slot/" + phone.slotId + "/?r=" + Date.now();
+  return true;
+}
+
+async function addPhone() {
   if (addingPhone) {
     console.error("rig_add_phone_skipped", "add already in progress");
     return;
@@ -460,12 +551,16 @@ function addPhone() {
   }
   addingPhone = true;
   try {
+    const addSelect = document.getElementById("add-phone-staff");
+    if (!addSelect) console.error("rig_add_phone_staff_missing", "add-phone staff selector is missing");
+    const pendingUid = addSelect ? String(addSelect.value || "") : "";
     const slotId = String(nextSlot++);
     const wrap = el("article", { className: "phone", "data-slot-id": slotId });
     const head = el("div", { className: "phone-head" });
     head.appendChild(el("strong", null, "Slot " + slotId));
     const select = el("select");
     staffOptions(select);
+    select.dataset.staffSig = staffSignature(staff);
     head.appendChild(select);
     const reload = el("button", { type: "button", className: "ghost" }, "Reload");
     const remove = el("button", { type: "button", className: "danger" }, "Remove");
@@ -490,31 +585,24 @@ function addPhone() {
         renderThumbs();
         return;
       }
-      const res = await fetch("/rig-api/quick-login", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ slotId, uid: select.value }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        alert(body.message || "Quick login failed");
-        return;
-      }
-      phone.uid = select.value;
-      renderThumbs();
-      iframe.src = "/slot/" + slotId + "/?r=" + Date.now();
+      await quickLoginPhone(phone, select.value);
     });
     phoneGrid.appendChild(wrap);
     phones.push(phone);
-    if (phones.length <= 2) {
+    if (phones.length <= ACTIVE_SLOT_LIMIT) {
       if (!activeSlots.includes(slotId)) activeSlots.push(slotId);
-    } else if (activeSlots.length < 2) {
+    } else if (activeSlots.length < ACTIVE_SLOT_LIMIT) {
       activeSlots.push(slotId);
     } else {
-      activeSlots[1] = slotId;
+      activeSlots[ACTIVE_SLOT_LIMIT - 1] = slotId;
     }
     layoutPhones();
+    if (pendingUid) {
+      await quickLoginPhone(phone, pendingUid);
+    } else {
+      console.error("rig_add_phone_manual", slotId, "manual login selected");
+    }
+    if (addSelect) addSelect.value = "";
   } finally {
     addingPhone = false;
   }
@@ -571,7 +659,11 @@ document.getElementById("logout-btn").addEventListener("click", async () => {
   gate.classList.remove("hidden");
 });
 
-document.getElementById("add-phone").addEventListener("click", () => addPhone());
+document.getElementById("add-phone").addEventListener("click", () => {
+  addPhone().catch((err) => {
+    console.error("rig_add_phone_failed", err instanceof Error ? err.message : String(err));
+  });
+});
 
 for (const btn of document.querySelectorAll("[data-advance]")) {
   btn.addEventListener("click", async () => {
