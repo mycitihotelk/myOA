@@ -283,6 +283,7 @@ export async function run(h) {
       await e.ov("labor law");
       await pg.locator("button", { hasText: "Close Wizard" }).click(); await pg.waitForTimeout(200);
       await T(pg, "admin-settings-tile-roles").locator("button", { hasText: "Open Wizard" }).first().click(); await pg.waitForTimeout(400);
+      await T(pg, "edit-staff-" + st.uid).click(); await pg.waitForTimeout(200);
       const field = T(pg, "al-entitled-" + st.uid);
       const initial = await field.inputValue();
       if (process.env.GR110_SHOTS) await T(pg, "user-row-" + st.uid).screenshot({ path: path.join(process.env.GR110_SHOTS, "part-al.png") });

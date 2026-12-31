@@ -297,6 +297,75 @@ await withPage(async ({ evaluate }) => {
     assert.equal(created.modal, false);
     assert.equal(created.row, true);
   });
+
+  await runTest("staff rows stay compact and Edit opens the Edit Staff modal with existing fields", async () => {
+    const rowId = await evaluate(`(() => {
+      const row = document.querySelector("[data-testid='users-table'] [data-testid^='user-row-']");
+      return row ? row.getAttribute("data-testid").replace("user-row-", "") : "";
+    })()`);
+    assert.ok(rowId, "expected a staff row");
+    const compact = await evaluate(`(() => {
+      const row = document.querySelector("[data-testid='user-row-${rowId}']");
+      const code = document.querySelector("[data-testid='user-code-${rowId}']");
+      const actions = Array.from(row.querySelectorAll(".ud-actions .btn"));
+      return {
+        nicknameInput: !!row.querySelector("[data-testid='nickname-input-${rowId}']"),
+        alField: !!row.querySelector("[data-testid='al-entitled-${rowId}']"),
+        otCheck: !!row.querySelector("[data-testid='can-claim-ot-${rowId}']"),
+        resign: !!row.querySelector("[data-testid='resign-date-${rowId}']"),
+        edit: !!document.querySelector("[data-testid='edit-staff-${rowId}']"),
+        codeNowrap: code && getComputedStyle(code).whiteSpace,
+        actionNowrap: actions.length > 0 && actions.every((btn) => getComputedStyle(btn).whiteSpace === "nowrap"),
+        actionLabels: actions.map((btn) => btn.textContent.trim()),
+      };
+    })()`);
+    assert.equal(compact.nicknameInput, false);
+    assert.equal(compact.alField, false);
+    assert.equal(compact.otCheck, false);
+    assert.equal(compact.resign, false);
+    assert.equal(compact.edit, true);
+    assert.equal(compact.codeNowrap, "nowrap");
+    assert.equal(compact.actionNowrap, true);
+    assert.ok(compact.actionLabels.includes("Edit"));
+    assert.ok(compact.actionLabels.includes("Edit Roles"));
+    await evaluate(`document.querySelector("[data-testid='edit-staff-${rowId}']").click()`);
+    const opened = await evaluate(`(() => {
+      const modal = document.querySelector("[data-testid='edit-staff-modal']");
+      const card = document.querySelector("[data-testid='edit-staff-form']");
+      return {
+        modal: !!modal,
+        dialog: modal && modal.getAttribute("role") === "dialog",
+        cardClass: card && card.className,
+        overflow: card && getComputedStyle(card).overflowY,
+        nickname: !!document.querySelector("[data-testid='nickname-input-${rowId}']"),
+        saveNick: !!document.querySelector("[data-testid='nickname-save-${rowId}']"),
+        al: !!document.querySelector("[data-testid='al-entitled-${rowId}']"),
+        gender: !!document.querySelector("[data-testid='gender-${rowId}']"),
+        start: !!document.querySelector("[data-testid='start-date-${rowId}']"),
+        leave: !!document.querySelector("[data-testid='leave-2027-${rowId}']"),
+        ot: !!document.querySelector("[data-testid='can-claim-ot-${rowId}']"),
+        resign: !!document.querySelector("[data-testid='resign-date-${rowId}']"),
+        close: !!document.querySelector("[data-testid='edit-staff-close']"),
+        cancel: !!document.querySelector("[data-testid='edit-staff-cancel']"),
+      };
+    })()`);
+    assert.equal(opened.modal, true);
+    assert.equal(opened.dialog, true);
+    assert.match(opened.cardClass, /modal-card/);
+    assert.equal(opened.overflow, "auto");
+    assert.equal(opened.nickname, true);
+    assert.equal(opened.saveNick, true);
+    assert.equal(opened.al, true);
+    assert.equal(opened.gender, true);
+    assert.equal(opened.start, true);
+    assert.equal(opened.leave, true);
+    assert.equal(opened.ot, true);
+    assert.equal(opened.resign, true);
+    assert.equal(opened.close, true);
+    assert.equal(opened.cancel, true);
+    await evaluate(`document.querySelector("[data-testid='edit-staff-cancel']").click()`);
+    assert.equal(await evaluate(`!!document.querySelector("[data-testid='edit-staff-modal']")`), false);
+  });
 });
 
 const failed = results.filter((r) => !r.pass);

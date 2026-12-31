@@ -545,6 +545,8 @@ label.btn.photobtn { position: relative; overflow: hidden; }
   vertical-align: middle;
 }
 .tbl tr:last-child td { border-bottom: 0; }
+table.users-dir-table td.ud-code { white-space: nowrap; }
+table.users-dir-table td.ud-actions .btn, table.users-dir-table td.ud-roles .role-badge, table.users-dir-table td.ud-status .pill { white-space: nowrap; }
 
 /* KPI Stat */
 .kpi-card {
@@ -1327,22 +1329,20 @@ html, body, #root { margin: 0; width: 100%; min-height: 100dvh; max-width: 100vw
     min-width: 0;
     max-width: 100%;
   }
-  table.users-dir-table td.ud-code { grid-column: 1; grid-row: 1; align-self: center; font-weight: 800; font-size: 14px; color: #0f172a; }
+  table.users-dir-table td.ud-code { grid-column: 1; grid-row: 1; align-self: center; font-weight: 800; font-size: 14px; color: #0f172a; white-space: nowrap; overflow-wrap: normal; word-break: keep-all; }
   table.users-dir-table td.ud-status { grid-column: 2; grid-row: 1; justify-self: end; text-align: right; align-self: center; }
   table.users-dir-table td.ud-status::before { text-align: right; }
   table.users-dir-table td.ud-name { grid-column: 1 / -1; font-size: 15px; }
   table.users-dir-table td.ud-roles { grid-column: 1 / -1; }
-  table.users-dir-table td.ud-anywhere { grid-column: 1; }
-  table.users-dir-table td.ud-resign { grid-column: 2; }
-  table.users-dir-table td.ud-resign input.inp { width: 100% !important; max-width: 100%; box-sizing: border-box; min-height: 34px; font-size: 13px !important; padding: 4px 6px !important; }
   table.users-dir-table td.ud-actions { grid-column: 1 / -1; padding-top: 8px; border-top: 1px dashed #e2e8f0; }
-  table.users-dir-table td.ud-view { grid-column: 1 / -1; }
   table.users-dir-table td.ud-actions > div { gap: 8px !important; }
-  table.users-dir-table td.ud-actions .btn, table.users-dir-table td.ud-view .btn, table.users-dir-table td.ud-roles .btn, table.users-dir-table td.ud-anywhere .btn {
+  table.users-dir-table td.ud-actions .btn, table.users-dir-table td.ud-roles .btn {
     min-height: 34px;
     padding: 6px 12px !important;
     font-size: 12.5px !important;
     white-space: nowrap;
+    overflow-wrap: normal;
+    word-break: keep-all;
   }
   table.users-dir-table > tbody > tr.users-dir-edit { display: block; width: 100%; box-sizing: border-box; margin-top: -6px; }
   table.users-dir-table > tbody > tr.users-dir-edit > td { display: block; width: 100%; box-sizing: border-box; border-radius: 10px; }
