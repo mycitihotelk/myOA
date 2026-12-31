@@ -3,6 +3,7 @@ import { createUserProfile } from "../src/auth.ts";
 import { klParts } from "../src/db.ts";
 import { openMigratedSqlite } from "../src/local-server.ts";
 import worker from "../src/index.ts";
+import { isValidSlotId, slotCookieName } from "../src/test-rig-slot.ts";
 import type { MyoaEnv } from "../src/types.ts";
 
 const NOW = new Date();
@@ -314,7 +315,8 @@ await runTest("rig workbench keeps three active phones, thumbnail switching, XSS
   const htmlText = await html.text();
   assert.match(htmlText, /id="phone-thumbs"/);
   assert.match(htmlText, /phone-parked/);
-  assert.match(htmlText, /min-width: 0; flex: 1; max-width: 100%; text-overflow: ellipsis/);
+  assert.match(htmlText, /phone-head-row/);
+  assert.match(htmlText, /\.phone-head select \{ width: 100%; min-width: 0; \}/);
   assert.match(htmlText, /calc\(\(100% - 24px\) \/ 3\)/);
   assert.match(htmlText, /data-stage="2"/);
   const addPhoneIdx = htmlText.indexOf('id="add-phone"');
@@ -396,6 +398,112 @@ await runTest("rig staff dropdowns survive polling and parked thumbnails stay co
   assert.match(source, /id="add-phone-staff"|getElementById\("add-phone-staff"\)/);
   assert.match(source, /\/rig-api\/quick-login/);
   assert.match(source, /pendingUid/);
+});
+
+await runTest("rig phones keep a true 390x844 viewport scaled with CSS transform and a two-row slot header", async () => {
+  const ui = await import("../src/test-rig-ui.ts");
+  assert.equal(typeof ui.TEST_RIG_HTML, "string");
+  assert.equal(typeof ui.TEST_RIG_JS, "string");
+  const f = await fixture(true);
+  const html = await f.call("/rig");
+  assert.equal(html.status, 200);
+  const htmlText = await html.text();
+  assert.equal(htmlText, ui.TEST_RIG_HTML);
+  assert.match(htmlText, /phone-viewport/);
+  assert.match(htmlText, /\.phone-viewport \{ width: 100%; overflow: hidden; position: relative; \}/);
+  assert.match(htmlText, /\.phone iframe \{ width: 390px; height: 844px; border: 0; background: white; display: block; transform-origin: top left; \}/);
+  assert.match(htmlText, /390/);
+  assert.match(htmlText, /844/);
+  assert.match(htmlText, /scale/);
+  assert.match(htmlText, /phone-head-row/);
+  assert.match(htmlText, /phone-head-actions/);
+  assert.match(htmlText, /\.phone-head \{ display: flex; flex-direction: column;/);
+  assert.match(htmlText, /\.phone-head select \{ width: 100%; min-width: 0; \}/);
+  assert.match(htmlText, /overflow-wrap: anywhere; word-break: break-word;/);
+  const js = await f.call("/rig/rig.js");
+  assert.equal(js.status, 200);
+  const source = await js.text();
+  assert.equal(source, ui.TEST_RIG_JS);
+  assert.match(source, /phone-viewport/);
+  assert.match(source, /ResizeObserver/);
+  assert.match(source, /layoutPhones\(\)/);
+  assert.match(source, /Math\.min\(1, viewportWidth \/ 390\)/);
+  assert.match(source, /iframe\.style\.transform = "scale\(" \+ scale \+ "\)"/);
+  assert.match(source, /Math\.round\(844 \* scale\)/);
+  assert.match(source, /phone-head-row/);
+  assert.match(source, /phone-head-actions/);
+  assert.match(source, /window\.addEventListener\("resize"/);
+  const scaleFn = source.match(/function scalePhoneViewport\(phone\) \{[\s\S]*?\n\}/);
+  assert.ok(scaleFn, "scalePhoneViewport missing from rig.js");
+  assert.match(scaleFn[0], /viewport\.clientWidth/);
+  assert.match(scaleFn[0], /rig_phone_scale_skipped/);
+  const layout = source.match(/function layoutPhones\(\) \{[\s\S]*?\n\}/);
+  assert.ok(layout, "layoutPhones missing from rig.js");
+  assert.match(layout[0], /scalePhoneViewports\(\)/);
+});
+
+await runTest("rig tabs mint isolated slot ids that stay valid and keep cookies apart", async () => {
+  const ui = await import("../src/test-rig-ui.ts");
+  assert.equal(typeof ui.TEST_RIG_JS, "string");
+  const source = ui.TEST_RIG_JS;
+  assert.match(source, /sessionStorage\.getItem\("myoa_rig_tab_id"\)/);
+  assert.match(source, /sessionStorage\.setItem\("myoa_rig_tab_id"/);
+  assert.match(source, /function randomRigTabId\(\)/);
+  assert.match(source, /function readRigTabId\(\)/);
+  assert.match(source, /function makeSlotId\(tabId, slotNumber\)/);
+  assert.match(source, /tabId \+ "-" \+ slotNumber/);
+  assert.match(source, /"Slot " \+ slotNumber/);
+  assert.match(source, /slotLabel\(phone\)/);
+  const makeFn = source.match(/function makeSlotId\(tabId, slotNumber\) \{[\s\S]*?\n\}/);
+  assert.ok(makeFn, "makeSlotId missing from rig.js");
+  const makeSlotId = new Function(makeFn[0] + "; return makeSlotId;")() as (tabId: string, slotNumber: number) => string;
+  const tabA = "t8k3p2";
+  const tabB = "q1w2e3";
+  const slotA1 = makeSlotId(tabA, 1);
+  const slotB1 = makeSlotId(tabB, 1);
+  assert.equal(slotA1, "t8k3p2-1");
+  assert.equal(slotB1, "q1w2e3-1");
+  assert.equal(isValidSlotId(slotA1), true);
+  assert.equal(isValidSlotId(slotB1), true);
+  assert.equal(isValidSlotId(makeSlotId(tabA, 6)), true);
+  assert.equal(slotCookieName(slotA1), "myoa_session_t8k3p2-1");
+  assert.equal(slotCookieName(slotB1), "myoa_session_q1w2e3-1");
+  assert.notEqual(slotA1, slotB1);
+
+  const f = await fixture(true);
+  const hm = await f.login("+60129991002");
+  const auth = { authorization: "Bearer " + hm.token, "content-type": "application/json" };
+  const loginA = await f.call("/rig-api/quick-login", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ slotId: slotA1, uid: "rig-hk" }),
+  });
+  assert.equal(loginA.status, 200);
+  const cookieA = cookieHeaderFromSetCookie(loginA.headers.get("set-cookie") || "");
+  assert.match(cookieA, /^myoa_session_t8k3p2-1=/);
+  const loginB = await f.call("/rig-api/quick-login", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ slotId: slotB1, uid: "rig-hk2" }),
+  });
+  assert.equal(loginB.status, 200);
+  const cookieB = cookieHeaderFromSetCookie(loginB.headers.get("set-cookie") || "");
+  assert.match(cookieB, /^myoa_session_q1w2e3-1=/);
+
+  const meA = await f.call("/slot/" + slotA1 + "/api/auth/me", { headers: { cookie: cookieA + "; " + cookieB } });
+  assert.equal(meA.status, 200);
+  const meABody = await meA.json() as { user: { uid: string } };
+  assert.equal(meABody.user.uid, "rig-hk");
+
+  const meB = await f.call("/slot/" + slotB1 + "/api/auth/me", { headers: { cookie: cookieA + "; " + cookieB } });
+  assert.equal(meB.status, 200);
+  const meBBody = await meB.json() as { user: { uid: string } };
+  assert.equal(meBBody.user.uid, "rig-hk2");
+
+  const bleedA = await f.call("/slot/" + slotA1 + "/api/auth/me", { headers: { cookie: cookieB } });
+  assert.equal(bleedA.status, 401);
+  const bleedB = await f.call("/slot/" + slotB1 + "/api/auth/me", { headers: { cookie: cookieA } });
+  assert.equal(bleedB.status, 401);
 });
 
 const failed = results.filter((r) => !r.pass);

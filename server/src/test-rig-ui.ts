@@ -38,18 +38,23 @@ export const TEST_RIG_HTML = `<!DOCTYPE html>
     .phone-active[data-stage="1"] { order: 1; }
     .phone-active[data-stage="2"] { order: 2; }
     .phone-parked { position: absolute; left: -12000px; top: 0; width: 390px; max-width: 390px; flex: 0 0 390px; visibility: hidden; pointer-events: none; order: 9; }
-    .phone-head { display: flex; gap: 6px; align-items: center; padding: 8px; background: #1e293b; color: #e2e8f0; min-width: 0; }
+    .phone-head { display: flex; flex-direction: column; gap: 6px; align-items: stretch; padding: 8px; background: #1e293b; color: #e2e8f0; min-width: 0; }
+    .phone-head-row { display: flex; gap: 6px; align-items: center; justify-content: space-between; min-width: 0; }
+    .phone-head-actions { display: flex; gap: 6px; align-items: center; flex: 0 0 auto; }
     .phone-head strong { flex: 0 0 auto; }
-    .phone-head select { min-width: 0; flex: 1; max-width: 100%; text-overflow: ellipsis; }
-    .phone-head button { flex: 0 0 auto; }
-    .phone iframe { width: 100%; height: min(844px, calc(100vh - 220px)); min-height: 560px; border: 0; background: white; display: block; }
+    .phone-head select { width: 100%; min-width: 0; }
+    .phone-head button { flex: 0 0 auto; padding: 4px 8px; font-size: 12px; }
+    .phone-viewport { width: 100%; overflow: hidden; position: relative; }
+    .phone iframe { width: 390px; height: 844px; border: 0; background: white; display: block; transform-origin: top left; }
     .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
     .tab { background: #e2e8f0; color: #0f172a; }
     .tab.active { background: var(--pri); color: white; }
-    .tab-panel { display: none; max-height: 80vh; overflow: auto; }
+    .tab-panel { display: none; max-height: 80vh; overflow: auto; overflow-wrap: anywhere; word-break: break-word; }
     .tab-panel.active { display: block; }
-    .feed { list-style: none; padding: 0; margin: 0; }
-    .feed li { border-bottom: 1px solid var(--line); padding: 8px 0; }
+    .monitor { overflow-wrap: anywhere; word-break: break-word; }
+    .feed { list-style: none; padding: 0; margin: 0; overflow-wrap: anywhere; word-break: break-word; }
+    .feed li { border-bottom: 1px solid var(--line); padding: 8px 0; overflow-wrap: anywhere; word-break: break-word; }
+    .feed li div, .feed li ul, .feed li ul li { overflow-wrap: anywhere; word-break: break-word; }
     .muted { color: var(--mut); }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { border-bottom: 1px solid var(--line); text-align: left; padding: 4px; vertical-align: top; }
@@ -129,6 +134,7 @@ const clockOffset = document.getElementById("clock-offset");
 
 let staff = [];
 let nextSlot = 1;
+const rigTabId = readRigTabId();
 let lastEventId = 0;
 let feedItems = [];
 let addingPhone = false;
@@ -137,6 +143,40 @@ let lastThumbSignature = "";
 const phones = [];
 const activeSlots = [];
 const ACTIVE_SLOT_LIMIT = 3;
+
+function randomRigTabId() {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let id = "";
+  for (const b of bytes) id += alphabet[b % alphabet.length];
+  return id;
+}
+
+function readRigTabId() {
+  try {
+    const existing = sessionStorage.getItem("myoa_rig_tab_id");
+    if (existing && /^[A-Za-z0-9]{6}$/.test(existing)) return existing;
+    if (existing) console.error("rig_tab_id_invalid", existing, "stored tab id is not 6 alphanumeric characters");
+  } catch (err) {
+    console.error("rig_tab_id_read_failed", err instanceof Error ? err.message : String(err));
+  }
+  const created = randomRigTabId();
+  try {
+    sessionStorage.setItem("myoa_rig_tab_id", created);
+  } catch (err) {
+    console.error("rig_tab_id_write_failed", err instanceof Error ? err.message : String(err));
+  }
+  return created;
+}
+
+function makeSlotId(tabId, slotNumber) {
+  return tabId + "-" + slotNumber;
+}
+
+function slotLabel(phone) {
+  return "Slot " + phone.slotNumber;
+}
 
 function el(tag, attrs, text) {
   const node = document.createElement(tag);
@@ -406,7 +446,7 @@ function renderThumbs() {
     });
     thumb.appendChild(el("div", { className: "phone-thumb-preview" }));
     const meta = el("div", { className: "phone-thumb-meta" });
-    meta.appendChild(el("div", { className: "phone-thumb-slot" }, "Slot " + phone.slotId));
+    meta.appendChild(el("div", { className: "phone-thumb-slot" }, slotLabel(phone)));
     meta.appendChild(el("div", { className: "phone-thumb-name" }, identity.name));
     meta.appendChild(el("div", { className: "phone-thumb-role" }, identity.roleLine || "No role"));
     thumb.appendChild(meta);
@@ -427,6 +467,31 @@ function renderThumbs() {
   }
 }
 
+function scalePhoneViewport(phone) {
+  const viewport = phone.el.querySelector(".phone-viewport");
+  const iframe = phone.iframe;
+  if (!viewport || !iframe) {
+    console.error("rig_phone_scale_skipped", phone.slotId, "viewport or iframe missing");
+    return;
+  }
+  const viewportWidth = viewport.clientWidth;
+  if (!viewportWidth) {
+    console.error("rig_phone_scale_skipped", phone.slotId, "viewport width is 0");
+    return;
+  }
+  const scale = Math.min(1, viewportWidth / 390);
+  iframe.style.transform = "scale(" + scale + ")";
+  viewport.style.height = Math.round(844 * scale) + "px";
+}
+
+function scalePhoneViewports() {
+  if (!phones.length) {
+    console.error("rig_phone_scale_skipped", "no phones to scale");
+    return;
+  }
+  for (const phone of phones) scalePhoneViewport(phone);
+}
+
 function layoutPhones() {
   for (const phone of phones) {
     const stage = activeSlots.indexOf(phone.slotId);
@@ -442,6 +507,7 @@ function layoutPhones() {
   }
   phoneCount.textContent = phones.length + " phones";
   renderThumbs();
+  scalePhoneViewports();
 }
 
 function activateSlot(slotId) {
@@ -468,6 +534,10 @@ function removePhone(slotId) {
     console.error("rig_remove_missing", slotId);
     return;
   }
+  const viewport = phone.el.querySelector(".phone-viewport");
+  if (viewport && phoneViewportObserver) phoneViewportObserver.unobserve(viewport);
+  else if (!viewport) console.error("rig_phone_unobserve_skipped", slotId, "viewport missing");
+  else console.error("rig_phone_unobserve_skipped", slotId, "ResizeObserver is unavailable");
   phone.el.remove();
   const idx = phones.findIndex((p) => p.slotId === slotId);
   if (idx >= 0) phones.splice(idx, 1);
@@ -554,22 +624,31 @@ async function addPhone() {
     const addSelect = document.getElementById("add-phone-staff");
     if (!addSelect) console.error("rig_add_phone_staff_missing", "add-phone staff selector is missing");
     const pendingUid = addSelect ? String(addSelect.value || "") : "";
-    const slotId = String(nextSlot++);
+    const slotNumber = nextSlot++;
+    const slotId = makeSlotId(rigTabId, slotNumber);
     const wrap = el("article", { className: "phone", "data-slot-id": slotId });
     const head = el("div", { className: "phone-head" });
-    head.appendChild(el("strong", null, "Slot " + slotId));
+    const headRow = el("div", { className: "phone-head-row" });
+    headRow.appendChild(el("strong", null, "Slot " + slotNumber));
+    const actions = el("div", { className: "phone-head-actions" });
+    const reload = el("button", { type: "button", className: "ghost" }, "Reload");
+    const remove = el("button", { type: "button", className: "danger" }, "Remove");
+    actions.appendChild(reload);
+    actions.appendChild(remove);
+    headRow.appendChild(actions);
     const select = el("select");
     staffOptions(select);
     select.dataset.staffSig = staffSignature(staff);
+    head.appendChild(headRow);
     head.appendChild(select);
-    const reload = el("button", { type: "button", className: "ghost" }, "Reload");
-    const remove = el("button", { type: "button", className: "danger" }, "Remove");
-    head.appendChild(reload);
-    head.appendChild(remove);
-    const iframe = el("iframe", { title: "Slot " + slotId, src: "/slot/" + slotId + "/", "data-slot-id": slotId });
+    const iframe = el("iframe", { title: "Slot " + slotNumber, src: "/slot/" + slotId + "/", "data-slot-id": slotId });
+    const viewport = el("div", { className: "phone-viewport" });
+    viewport.appendChild(iframe);
     wrap.appendChild(head);
-    wrap.appendChild(iframe);
-    const phone = { slotId, el: wrap, iframe, select, uid: "" };
+    wrap.appendChild(viewport);
+    if (typeof ResizeObserver === "function") phoneViewportObserver.observe(viewport);
+    else console.error("rig_phone_scale_skipped", slotId, "ResizeObserver is unavailable");
+    const phone = { slotId, slotNumber, el: wrap, iframe, select, uid: "" };
     reload.addEventListener("click", () => {
       iframe.src = "/slot/" + slotId + "/?r=" + Date.now();
     });
@@ -624,6 +703,7 @@ async function loadState() {
   gate.classList.add("hidden");
   workbench.classList.remove("hidden");
   await refreshAllPhoneIdentities();
+  if (phones.length) layoutPhones();
   return true;
 }
 
@@ -736,6 +816,20 @@ for (const tab of document.querySelectorAll(".tab")) {
     document.getElementById("tab-" + tab.dataset.tab).classList.add("active");
   });
 }
+
+const phoneViewportObserver = typeof ResizeObserver === "function"
+  ? new ResizeObserver(() => {
+    scalePhoneViewports();
+  })
+  : null;
+if (phoneViewportObserver) {
+  phoneViewportObserver.observe(phoneGrid);
+} else {
+  console.error("rig_phone_scale_skipped", "ResizeObserver is unavailable");
+}
+window.addEventListener("resize", () => {
+  layoutPhones();
+});
 
 loadState().catch((err) => {
   console.error("rig_state_failed", err);
