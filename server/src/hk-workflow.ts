@@ -382,8 +382,8 @@ async function dispatchCandidates(db: SqlDatabase, doc: WorkflowDoc, now: Date, 
   const attendants = users.filter((u) => isHkCleaningStaff(u));
   const punches = await db.all<{ uid: string; shift_code: string | null; work_date: string; clock_in_at: string }>(
     `SELECT uid, shift_code, work_date, clock_in_at FROM attendance_daily_ledger
-     WHERE work_date IN (?, ?) AND clock_in_at IS NOT NULL AND clock_out_at IS NULL`,
-    [today, addDays(today, -1)],
+     WHERE tenant_id = ? AND work_date IN (?, ?) AND clock_in_at IS NOT NULL AND clock_out_at IS NULL`,
+    [scope.tenantId, today, addDays(today, -1)],
   );
   const open = new Map(punches.filter((p) => p.work_date === today || now.getTime() - Date.parse(p.clock_in_at) < 16 * 3600_000).map((p) => [p.uid, p]));
   const tasks = await todayTasks(db, now, scope);
@@ -497,12 +497,12 @@ function remainingCleanByFloor(doc: WorkflowDoc, claimed: DispatchEntry[]): Reco
   return remaining;
 }
 
-async function clockedInUidSet(db: SqlDatabase, now: Date): Promise<Set<string>> {
+async function clockedInUidSet(db: SqlDatabase, now: Date, scope: OpsTenantScope = defaultOpsScope()): Promise<Set<string>> {
   const today = klParts(now).date;
   const punches = await db.all<{ uid: string; work_date: string; clock_in_at: string }>(
     `SELECT uid, work_date, clock_in_at FROM attendance_daily_ledger
-     WHERE work_date IN (?, ?) AND clock_in_at IS NOT NULL AND clock_out_at IS NULL`,
-    [today, addDays(today, -1)],
+     WHERE tenant_id = ? AND work_date IN (?, ?) AND clock_in_at IS NOT NULL AND clock_out_at IS NULL`,
+    [scope.tenantId, today, addDays(today, -1)],
   );
   return new Set(punches.filter((p) => p.work_date === today || now.getTime() - Date.parse(p.clock_in_at) < 16 * 3600_000).map((p) => p.uid));
 }
@@ -695,7 +695,7 @@ export async function evaluateTopUpDutyForAttendant(db: SqlDatabase, uid: string
     return null;
   }
   const name = await staffDisplayName(db, uid);
-  const clockedIn = await clockedInUidSet(db, now);
+  const clockedIn = await clockedInUidSet(db, now, scope);
   if (!clockedIn.has(uid)) {
     console.info("hk_topup_duty skipped: attendant is not clocked in", { uid, room, floor: t.floor });
     return null;
@@ -735,7 +735,7 @@ export async function releaseClockedOutTopUpDuties(db: SqlDatabase, now = new Da
     console.info("hk_topup_duty_released_clockout skipped: no active top-up duties");
     return;
   }
-  const clockedIn = await clockedInUidSet(db, now);
+  const clockedIn = await clockedInUidSet(db, now, scope);
   for (const uid of holders) {
     if (clockedIn.has(uid)) continue;
     await releaseTopUpDutiesForUid(db, uid, now, "staff", scope);

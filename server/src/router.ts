@@ -1,6 +1,8 @@
-import { getHotelWifi, syncHotelIp } from "./hotel-wifi.ts";
+import { syncHotelIp } from "./hotel-wifi.ts";
 import { verifyAuditChain } from "./audit-log.ts";
 import {
+  getAttendanceToday,
+  listClockFailures,
   manualAdjustAttendance,
   recordClockPunch,
   type GeoPayload,
@@ -29,7 +31,7 @@ import {
 import { createBackupSnapshot, restoreBackupSnapshot, type BackupSnapshot } from "./backup-restore.ts";
 import { runCronTick } from "./cron.ts";
 import { createPci, createRoomBlockRequest, listActivePci, listRoomBlocks, updatePci } from "./room-requests.ts";
-import { addDays, ApiError, klParts, type SqlDatabase } from "./db.ts";
+import { ApiError, type SqlDatabase } from "./db.ts";
 import { etagMatches, getOccupancyForecast, ingestEzeeSnapshot, listEzeeReconciliation, type EzeeSyncPayload } from "./ezee-sync.ts";
 import { applyWorkflowAction, assertFloorStockBeforeRoomStart, getWorkflow, releaseTopUpDutiesForUid, runDispatch, trackManualAssignment, type WorkflowAction } from "./hk-workflow.ts";
 import { applyLeave, cancelLeave, decideLeave, getLeaveBalances, listLeaveRequests, type LeaveType } from "./leave.ts";
@@ -70,21 +72,19 @@ import {
   nearbyRegularShifts,
   createOtRequest,
   decideOtRequest,
+  listOtRequests,
   submitEmergencyOtPostMidnightEndTime,
 } from "./ot.ts";
 import {
-  canAccessDepartment,
   canAccessPerson,
   canManageRoster,
   canReadAuditLog,
-  canViewClockFailures,
   canViewOwnerKpi,
   canViewHousekeepingInventory,
   canViewMaintenanceInventory,
   canViewMaintenanceTeamTools,
   canViewStatutoryLeaveEntitlements,
   isAdminLike,
-  isManagerLike,
 } from "./rbac.ts";
 import {
   formatOperationalHoursCsv,
@@ -414,32 +414,15 @@ export async function handleRequest(
 
     // Attendance Clock, Today Ledger, Failures & Manual Adjust
     if (method === "GET" && path === "/api/attendance/today") {
-      const kl = klParts(now);
-      const ledger = await db.first(
-        "SELECT * FROM attendance_daily_ledger WHERE uid = ? AND work_date = ?",
-        [actor.uid, kl.date],
-      );
-      const openLedger = await db.first<{ work_date: string } & Record<string, unknown>>(
-        "SELECT * FROM attendance_daily_ledger WHERE uid = ? AND clock_in_at IS NOT NULL AND clock_out_at IS NULL ORDER BY work_date DESC LIMIT 1",
-        [actor.uid],
-      );
-      const hotelWifiActive = (await getHotelWifi(db)).ips.length > 0;
-      const yesterday = addDays(kl.date, -1);
-      const openIsCurrent = Boolean(openLedger && (openLedger.work_date === kl.date || openLedger.work_date === yesterday));
-      if (openLedger && !openIsCurrent) {
-        console.info("attendance.today skipped stale open ledger for clock card", { uid: actor.uid, workDate: openLedger.work_date, todayKl: kl.date });
-      }
-      if (!openIsCurrent && !ledger) {
-        console.info("attendance.today no open punch and no ledger for today; Clock In remains available", { uid: actor.uid, todayKl: kl.date });
-      }
-      return json(request, { workDate: kl.date, serverTime: kl.time, ledger: (openIsCurrent ? openLedger : null) ?? ledger ?? null, hotelWifiActive, regularShifts: await nearbyRegularShifts(db, actor.uid, kl.date) });
+      const today = await getAttendanceToday(db, actor, now, opsScope);
+      return json(request, { ...today, regularShifts: await nearbyRegularShifts(db, actor.uid, today.workDate, opsScope) });
     }
     if (method === "POST" && path === "/api/attendance/clock") {
       const body = await readJson<{ action?: "in" | "out"; geo?: GeoPayload; earlyOutReason?: string }>(request);
       if (body.action !== "in" && body.action !== "out") {
         throw new ApiError(400, "INVALID_ACTION", "action must be 'in' or 'out'.");
       }
-      const res = await recordClockPunch(db, actor, { action: body.action, geo: body.geo ?? {}, earlyOutReason: body.earlyOutReason, requestIp: request.headers.get("cf-connecting-ip") }, now);
+      const res = await recordClockPunch(db, actor, { action: body.action, geo: body.geo ?? {}, earlyOutReason: body.earlyOutReason, requestIp: request.headers.get("cf-connecting-ip") }, now, opsScope);
       if (body.action === "out") {
         try {
           await releaseTopUpDutiesForUid(db, actor.uid, now, actor.role, opsScope);
@@ -473,30 +456,12 @@ export async function handleRequest(
         decodeURIComponent(ledgerAdjustMatch[1]),
         { ...body, reason: body.reason ?? "" },
         now,
+        opsScope,
       );
       return json(request, { ledger: updated });
     }
     if (method === "GET" && path === "/api/attendance/failures") {
-      if (!canViewClockFailures(actor)) {
-        throw new ApiError(403, "FORBIDDEN", "Only managers (HOD, HR, HM, Admin, Superuser) may view failed/flagged GPS records.");
-      }
-      const deptFilter = url.searchParams.get("department");
-      const rows = deptFilter
-        ? await db.all(
-            `SELECT cf.*, u.name AS staff_name, u.nickname AS staff_nickname, u.department
-             FROM clock_failures cf
-             JOIN users u ON u.uid = cf.uid
-             WHERE u.department = ?
-             ORDER BY cf.attempted_at DESC LIMIT 100`,
-            [deptFilter],
-          )
-        : await db.all(
-            `SELECT cf.*, u.name AS staff_name, u.nickname AS staff_nickname, u.department
-             FROM clock_failures cf
-             LEFT JOIN users u ON u.uid = cf.uid
-             ORDER BY cf.attempted_at DESC LIMIT 100`,
-          );
-      return json(request, { failures: rows });
+      return json(request, { failures: await listClockFailures(db, actor, url.searchParams.get("department"), opsScope) });
     }
 
     // Shifts, Rosters, Holidays & Month Locks
@@ -505,7 +470,7 @@ export async function handleRequest(
       if (includeInactive && !canManageRoster(actor)) {
         throw new ApiError(403, "FORBIDDEN", "Not permitted to manage shifts.");
       }
-      return json(request, { shifts: await listShifts(db, includeInactive) });
+      return json(request, { shifts: await listShifts(db, includeInactive, opsScope) });
     }
     if (method === "POST" && path === "/api/shifts") {
       const raw = await readJson<Record<string, unknown>>(request);
@@ -530,13 +495,13 @@ export async function handleRequest(
         active: toBool(pick("active")),
       };
       const code = body.code.trim().toUpperCase();
-      const existed = code ? await db.first<{ code: string; active: number }>("SELECT code, active FROM shifts WHERE code = ?", [code]) : null;
+      const existed = code ? await db.first<{ code: string; active: number }>("SELECT code, active FROM shifts WHERE tenant_id = ? AND code = ?", [opsScope.tenantId, code]) : null;
       if (existed && existed.active === 1 && body.active === false) {
         const reassignRaw = raw.reassignToShiftId ?? raw.reassign_to_shift_id;
-        const result = await deactivateShiftWithReassignment(db, actor, code, typeof reassignRaw === "string" ? reassignRaw : null, now);
+        const result = await deactivateShiftWithReassignment(db, actor, code, typeof reassignRaw === "string" ? reassignRaw : null, now, opsScope);
         return json(request, { shift: result.shift, created: false, updated: true, deactivated: true, reassignedTo: result.reassignedTo, reassignedStaff: result.reassignedStaff, reassignedRosterEntries: result.reassignedRosterEntries });
       }
-      const shift = await upsertShift(db, actor, body, now);
+      const shift = await upsertShift(db, actor, body, now, opsScope);
       return json(request, { shift, created: !existed, updated: Boolean(existed) }, existed ? 200 : 201);
     }
     const shiftAffectedMatch = /^\/api\/shifts\/(.+)\/affected-staff$/.exec(path);
@@ -548,7 +513,7 @@ export async function handleRequest(
       } catch {
         /* keep raw */
       }
-      const info = await listShiftAffectedStaff(db, code, now);
+      const info = await listShiftAffectedStaff(db, code, now, actor, opsScope);
       return json(request, { shiftCode: info.code, today: info.today, affectedStaff: info.affectedStaff, affectedCount: info.affectedStaff.length, upcomingRosterEntries: info.upcomingRosterEntries });
     }
     const shiftDeleteMatch = /^\/api\/shifts\/(.+)$/.exec(path);
@@ -569,7 +534,7 @@ export async function handleRequest(
         const v = body.reassignToShiftId ?? body.reassign_to_shift_id ?? body.reassignToShiftCode;
         if (typeof v === "string") reassignTo = v;
       }
-      const result = await deactivateShiftWithReassignment(db, actor, code, reassignTo, now);
+      const result = await deactivateShiftWithReassignment(db, actor, code, reassignTo, now, opsScope);
       return json(request, { shift: result.shift, deactivated: true, reassignedTo: result.reassignedTo, reassignedStaff: result.reassignedStaff, reassignedRosterEntries: result.reassignedRosterEntries });
     }
     if (method === "GET" && path === "/api/holidays") {
@@ -589,21 +554,21 @@ export async function handleRequest(
     }
     if (method === "GET" && path === "/api/rosters/effective") {
       const yearMonth = url.searchParams.get("yearMonth") ?? "";
-      return json(request, await listEffectiveRoster(db, actor, yearMonth, now));
+      return json(request, await listEffectiveRoster(db, actor, yearMonth, now, opsScope));
     }
     if (method === "GET" && path === "/api/rosters") {
       const yearMonth = url.searchParams.get("yearMonth") ?? undefined;
       const uid = url.searchParams.get("uid") ?? undefined;
       const department = url.searchParams.get("department") ?? undefined;
-      return json(request, { rosters: await listRosters(db, actor, { yearMonth, uid, department }) });
+      return json(request, { rosters: await listRosters(db, actor, { yearMonth, uid, department }, opsScope) });
     }
     if (method === "POST" && path === "/api/rosters/draft") {
       const body = await readJson<{ uid: string; yearMonth: string; days: Record<string, RosterDayEntry> }>(request);
-      return json(request, { roster: await saveRosterDraft(db, actor, body, now) });
+      return json(request, { roster: await saveRosterDraft(db, actor, body, now, opsScope) });
     }
     if (method === "POST" && path === "/api/rosters/publish") {
       const body = await readJson<{ uids: string[]; yearMonth: string }>(request);
-      return json(request, await publishRoster(db, actor, body, now));
+      return json(request, await publishRoster(db, actor, body, now, opsScope));
     }
     if (method === "POST" && path === "/api/rosters/bulk-assign") {
       const body = await readJson<{
@@ -613,19 +578,19 @@ export async function handleRequest(
         dayType: "W" | "R" | "PH";
         shiftCode?: string;
       }>(request);
-      return json(request, await bulkAssignRoster(db, actor, body, now));
+      return json(request, await bulkAssignRoster(db, actor, body, now, opsScope));
     }
     if (method === "POST" && path === "/api/rosters/copy-last-week") {
       const body = await readJson<{ uids: string[]; targetWeekStart: string }>(request);
-      return json(request, await copyLastWeekRoster(db, actor, body, now));
+      return json(request, await copyLastWeekRoster(db, actor, body, now, opsScope));
     }
     if (method === "POST" && path === "/api/month-locks") {
       const body = await readJson<{ periodKey: string }>(request);
-      return json(request, await lockMonthPeriod(db, actor, body.periodKey, now));
+      return json(request, await lockMonthPeriod(db, actor, body.periodKey, now, opsScope));
     }
     const unlockMatch = /^\/api\/month-locks\/([^/]+)$/.exec(path);
     if (method === "DELETE" && unlockMatch) {
-      await unlockMonthPeriod(db, actor, decodeURIComponent(unlockMatch[1]), now);
+      await unlockMonthPeriod(db, actor, decodeURIComponent(unlockMatch[1]), now, opsScope);
       return json(request, { ok: true });
     }
 
@@ -633,25 +598,7 @@ export async function handleRequest(
     if (method === "GET" && path === "/api/ot") {
       const status = url.searchParams.get("status") ?? undefined;
       const department = url.searchParams.get("department") ?? undefined;
-      const where: string[] = [];
-      const params: unknown[] = [];
-      if (status) { where.push("o.status = ?"); params.push(status); }
-      if (department) { where.push("o.department = ?"); params.push(department); }
-      if (!isManagerLike(actor) && actor.role === "staff") { where.push("o.uid = ?"); params.push(actor.uid); }
-      const rows = await db.all<Record<string, unknown>>(
-        `SELECT o.*, u.name AS staff_name, u.nickname AS staff_nickname, u.staff_code
-         FROM ot_requests o
-         LEFT JOIN users u ON u.uid = o.uid
-         ${where.length ? "WHERE " + where.join(" AND ") : ""}
-         ORDER BY o.created_at DESC LIMIT 200`,
-        params,
-      );
-      const filtered = rows.filter((r) => {
-        const dept = String(r.department || "");
-        if (isManagerLike(actor)) return true;
-        return r.uid === actor.uid || canAccessDepartment(actor, dept);
-      });
-      return json(request, { otRequests: filtered });
+      return json(request, { otRequests: await listOtRequests(db, actor, { status, department }, opsScope) });
     }
     if (method === "POST" && path === "/api/ot") {
       const body = await readJson<{
@@ -664,7 +611,7 @@ export async function handleRequest(
         reason?: string;
         overnight?: boolean;
       }>(request);
-      return json(request, { ot: await createOtRequest(db, actor, body, now) }, 201);
+      return json(request, { ot: await createOtRequest(db, actor, body, now, opsScope) }, 201);
     }
     const otDecideMatch = /^\/api\/ot\/([^/]+)\/(approve|reject)$/.exec(path);
     if (method === "POST" && otDecideMatch) {
@@ -676,19 +623,20 @@ export async function handleRequest(
         otDecideMatch[2] as "approve" | "reject",
         body.reason ?? "",
         now,
+        opsScope,
       );
       return json(request, { ot });
     }
     const otClockMatch = /^\/api\/ot\/([^/]+)\/clock$/.exec(path);
     if (method === "POST" && otClockMatch) {
       const body = await readJson<{ action: "ot_in" | "ot_out"; geo?: GeoPayload }>(request);
-      const ot = await clockOtPunch(db, actor, decodeURIComponent(otClockMatch[1]), body.action, body.geo ?? {}, now, request.headers.get("cf-connecting-ip"));
+      const ot = await clockOtPunch(db, actor, decodeURIComponent(otClockMatch[1]), body.action, body.geo ?? {}, now, request.headers.get("cf-connecting-ip"), opsScope);
       return json(request, { ot });
     }
     const otEmergEndMatch = /^\/api\/ot\/([^/]+)\/emergency-end-time$/.exec(path);
     if (method === "POST" && otEmergEndMatch) {
       const body = await readJson<{ endTime: string; reason: string }>(request);
-      const ot = await submitEmergencyOtPostMidnightEndTime(db, actor, decodeURIComponent(otEmergEndMatch[1]), body, now);
+      const ot = await submitEmergencyOtPostMidnightEndTime(db, actor, decodeURIComponent(otEmergEndMatch[1]), body, now, opsScope);
       return json(request, { ot });
     }
 
@@ -704,7 +652,7 @@ export async function handleRequest(
       }
       const yearParam = url.searchParams.get("year");
       const year = yearParam ? Number(yearParam) : undefined;
-      const balances = await getLeaveBalances(db, targetUid, Number.isFinite(year) ? year : undefined, now);
+      const balances = await getLeaveBalances(db, targetUid, Number.isFinite(year) ? year : undefined, now, opsScope);
       if (!canViewStatutoryLeaveEntitlements(actor)) {
         const { mc: _mc, hosp: _hosp, ml: _ml, pl: _pl, cl: _cl, mrl: _mrl, ...visible } = balances;
         return json(request, visible);
@@ -722,7 +670,7 @@ export async function handleRequest(
           month: url.searchParams.get("month") || undefined,
           leaveType: url.searchParams.get("leaveType") || undefined,
           limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
-        }),
+        }, opsScope),
       });
     }
     if (method === "POST" && path === "/api/leave") {
@@ -735,23 +683,23 @@ export async function handleRequest(
         mcR2Key?: string | null;
         reason?: string;
       }>(request);
-      return json(request, { leave: await applyLeave(db, actor, body, now) }, 201);
+      return json(request, { leave: await applyLeave(db, actor, body, now, opsScope) }, 201);
     }
     const leaveCancelMatch = /^\/api\/leave\/([^/]+)\/cancel$/.exec(path);
     if (method === "POST" && leaveCancelMatch) {
-      return json(request, { leave: await cancelLeave(db, actor, decodeURIComponent(leaveCancelMatch[1]), now) });
+      return json(request, { leave: await cancelLeave(db, actor, decodeURIComponent(leaveCancelMatch[1]), now, opsScope) });
     }
     const leaveDeletionMatch = /^\/api\/leave\/([^/]+)\/deletion-request$/.exec(path);
     if (method === "POST" && leaveDeletionMatch) {
       const body = await readJson<{ reason?: unknown }>(request);
-      return json(request, { request: await requestLeaveDeletion(db, actor, decodeURIComponent(leaveDeletionMatch[1]), body.reason, now) }, 201);
+      return json(request, { request: await requestLeaveDeletion(db, actor, decodeURIComponent(leaveDeletionMatch[1]), body.reason, now, opsScope) }, 201);
     }
     if (method === "GET" && path === "/api/leave-admin") {
-      return json(request, await getLeaveAdminOverview(db, actor, now, url.searchParams.get("closingYear")));
+      return json(request, await getLeaveAdminOverview(db, actor, now, url.searchParams.get("closingYear"), opsScope));
     }
     if (method === "POST" && path === "/api/leave-admin/carry-forward") {
       const body = await readJson<{ uid?: unknown; days?: unknown; reason?: unknown }>(request);
-      return json(request, { request: await requestCarryForward(db, actor, body, now) }, 201);
+      return json(request, { request: await requestCarryForward(db, actor, body, now, opsScope) }, 201);
     }
     if (method === "POST" && path === "/api/leave-admin/carry-forward/confirm") {
       const body = await readJson<{ uid?: unknown; days?: unknown; reason?: unknown }>(request);
@@ -759,12 +707,12 @@ export async function handleRequest(
     }
     if (method === "POST" && path === "/api/leave-admin/settlements") {
       const body = await readJson<{ uid?: unknown; closingYear?: unknown; option?: unknown; note?: unknown }>(request);
-      return json(request, { settlement: await settleNegativeLeave(db, actor, body, now) }, 201);
+      return json(request, { settlement: await settleNegativeLeave(db, actor, body, now, opsScope) }, 201);
     }
     const adminDecideMatch = /^\/api\/leave-admin\/(carry-forward|deletions)\/([^/]+)\/(approve|reject)$/.exec(path);
     if (method === "POST" && adminDecideMatch) {
       const decide = adminDecideMatch[1] === "carry-forward" ? decideCarryForward : decideLeaveDeletion;
-      return json(request, { request: await decide(db, actor, decodeURIComponent(adminDecideMatch[2]), adminDecideMatch[3] as "approve" | "reject", now) });
+      return json(request, { request: await decide(db, actor, decodeURIComponent(adminDecideMatch[2]), adminDecideMatch[3] as "approve" | "reject", now, opsScope) });
     }
     const leaveDecideMatch = /^\/api\/leave\/([^/]+)\/(approve|reject)$/.exec(path);
     if (method === "POST" && leaveDecideMatch) {
@@ -774,6 +722,7 @@ export async function handleRequest(
         decodeURIComponent(leaveDecideMatch[1]),
         leaveDecideMatch[2] as "approve" | "reject",
         now,
+        opsScope,
       );
       return json(request, res);
     }
@@ -851,7 +800,7 @@ export async function handleRequest(
       return json(request, await updatePci(db, actor, decodeURIComponent(pciMatch[1]), body, now, opsScope));
     }
     if (method === "GET" && path === "/api/housekeeping/shift-staff") {
-      const shift = await listHousekeepingShiftStaff(db, actor, now);
+      const shift = await listHousekeepingShiftStaff(db, actor, now, opsScope);
       return json(request, { ...shift, workflow: await getWorkflow(db, actor, now, opsScope) });
     }
     if (method === "GET" && path === "/api/housekeeping/workflow") {
@@ -1025,7 +974,7 @@ export async function handleRequest(
       const toDate = url.searchParams.get("to") ?? "";
       const department = url.searchParams.get("department") ?? undefined;
       const format = url.searchParams.get("format") ?? "json";
-      const report = await getOperationalHoursReport(db, actor, { fromDate, toDate, department });
+      const report = await getOperationalHoursReport(db, actor, { fromDate, toDate, department }, opsScope);
       if (format === "csv") return csv(request, formatOperationalHoursCsv(report.rows), report.filename);
       return json(request, report);
     }
@@ -1033,7 +982,7 @@ export async function handleRequest(
       const periodKey = url.searchParams.get("period") ?? "";
       const department = url.searchParams.get("department") ?? undefined;
       const format = url.searchParams.get("format") ?? "json";
-      const report = await getMonthlyOperationalHours(db, actor, periodKey, department);
+      const report = await getMonthlyOperationalHours(db, actor, periodKey, department, opsScope);
       if (format === "csv") return csv(request, formatOperationalHoursCsv(report.rows), report.filename);
       return json(request, report);
     }
@@ -1041,13 +990,13 @@ export async function handleRequest(
     if (method === "GET" && registerMatch) {
       const fromDate = url.searchParams.get("from") ?? "";
       const toDate = url.searchParams.get("to") ?? "";
-      return json(request, await getPersonAttendanceRegister(db, actor, decodeURIComponent(registerMatch[1]), fromDate, toDate));
+      return json(request, await getPersonAttendanceRegister(db, actor, decodeURIComponent(registerMatch[1]), fromDate, toDate, opsScope));
     }
     if (method === "GET" && path === "/api/reports/ot") {
       const fromDate = url.searchParams.get("from") ?? "";
       const toDate = url.searchParams.get("to") ?? "";
       const department = url.searchParams.get("department") ?? undefined;
-      return json(request, { rows: await getOtHoursReport(db, actor, fromDate, toDate, department) });
+      return json(request, { rows: await getOtHoursReport(db, actor, fromDate, toDate, department, opsScope) });
     }
 
     // Notifications, Announcements & Settings

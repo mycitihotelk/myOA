@@ -2,6 +2,7 @@ import { ApiError, isValidIsoDate, type SqlDatabase } from "./db.ts";
 import { canAccessDepartment, hasRole, isNonStaff, seesAllDepartments } from "./rbac.ts";
 import { getCycleBounds, salaryCutoffFromDb } from "./rosters.ts";
 import { getSettings } from "./notifications.ts";
+import { defaultOpsScope, omitTenantIdRows, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
 import { preferredStaffName, type SessionUser, type UserRecord } from "./types.ts";
 
 export interface OperationalHoursRow {
@@ -30,6 +31,7 @@ export async function getOperationalHoursReport(
   db: SqlDatabase,
   actor: SessionUser,
   input: { fromDate: string; toDate: string; department?: string },
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{
   fromDate: string;
   toDate: string;
@@ -56,7 +58,7 @@ export async function getOperationalHoursReport(
     return canAccessDepartment(actor, u.department);
   });
 
-  const ledgerRows = await db.all<{
+  const ledgerRows = await sqlFromScope(db, scope).query<{
     uid: string;
     work_date: string;
     normal_shift_hours: number;
@@ -68,8 +70,8 @@ export async function getOperationalHoursReport(
   }>(
     `SELECT uid, work_date, normal_shift_hours, verified_ot_hours, ot_multiplier, late_minutes, clock_in_at, gps_flagged
      FROM attendance_daily_ledger
-     WHERE work_date >= ? AND work_date <= ?${isSelfOnly ? " AND uid = ?" : ""}`,
-    isSelfOnly ? [input.fromDate, input.toDate, actor.uid] : [input.fromDate, input.toDate],
+     WHERE tenant_id = ? AND work_date >= ? AND work_date <= ?${isSelfOnly ? " AND uid = ?" : ""}`,
+    isSelfOnly ? [scope.tenantId, input.fromDate, input.toDate, actor.uid] : [scope.tenantId, input.fromDate, input.toDate],
   );
 
   const byUid = new Map<string, typeof ledgerRows>();
@@ -208,6 +210,7 @@ export async function getMonthlyOperationalHours(
   actor: SessionUser,
   periodKey: string,
   department?: string,
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   const cutoff = await salaryCutoffFromDb(db);
   const bounds = getCycleBounds(periodKey, cutoff);
@@ -215,7 +218,7 @@ export async function getMonthlyOperationalHours(
     fromDate: bounds.cycleStart,
     toDate: bounds.cycleEnd,
     department,
-  });
+  }, scope);
   return {
     ...report,
     periodKey,
@@ -229,6 +232,7 @@ export async function getPersonAttendanceRegister(
   targetUid: string,
   fromDate: string,
   toDate: string,
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   if (!isValidIsoDate(fromDate) || !isValidIsoDate(toDate) || fromDate > toDate) {
     throw new ApiError(400, "INVALID_DATE_RANGE", "fromDate and toDate must be valid YYYY-MM-DD dates.");
@@ -246,12 +250,12 @@ export async function getPersonAttendanceRegister(
     throw new ApiError(403, "FORBIDDEN", "Not permitted to view this attendance register.");
   }
 
-  const entries = await db.all(
+  const entries = omitTenantIdRows(await sqlFromScope(db, scope).query<Record<string, unknown>>(
     `SELECT * FROM attendance_daily_ledger
-     WHERE uid = ? AND work_date >= ? AND work_date <= ?
+     WHERE tenant_id = ? AND uid = ? AND work_date >= ? AND work_date <= ?
      ORDER BY work_date ASC`,
-    [targetUid, fromDate, toDate],
-  );
+    [scope.tenantId, targetUid, fromDate, toDate],
+  ));
   return {
     uid: target.uid,
     name: preferredStaffName(target),
@@ -269,18 +273,19 @@ export async function getOtHoursReport(
   fromDate: string,
   toDate: string,
   department?: string,
+  scope: OpsTenantScope = defaultOpsScope(),
 ) {
   if (!isValidIsoDate(fromDate) || !isValidIsoDate(toDate) || fromDate > toDate) {
     throw new ApiError(400, "INVALID_DATE_RANGE", "fromDate and toDate must be valid YYYY-MM-DD dates.");
   }
-  const rows = await db.all<Record<string, unknown>>(
+  const rows = omitTenantIdRows(await sqlFromScope(db, scope).query<Record<string, unknown>>(
     `SELECT o.*, u.name AS staff_name, u.nickname AS staff_nickname, u.staff_code
      FROM ot_requests o
      JOIN users u ON u.uid = o.uid
-     WHERE o.work_date >= ? AND o.work_date <= ? AND u.role NOT IN ('admin','superuser')
+     WHERE o.tenant_id = ? AND o.work_date >= ? AND o.work_date <= ? AND u.role NOT IN ('admin','superuser')
      ORDER BY o.work_date ASC, o.created_at ASC`,
-    [fromDate, toDate],
-  );
+    [scope.tenantId, fromDate, toDate],
+  ));
   return rows.filter((r) => {
     const dept = String(r.department || "");
     if (department && dept !== department) return false;

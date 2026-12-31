@@ -1,5 +1,6 @@
 import { appendAuditLog } from "./audit-log.ts";
 import { addDays, ApiError, isValidHhMm, isValidIsoDate, klParts, pad2, type SqlDatabase } from "./db.ts";
+import { defaultOpsScope, omitTenantId, opsEventKey, publishOpsEvent, rosterRowId, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
 import { canAccessDepartment, canLockMonth, canManageRoster, hasRole, isAdminLike, isNonStaff, isValidDepartment, seesAllDepartments, canManageDepartment, isManagerLike } from "./rbac.ts";
 import { loadHolidayMap, type HolidayMap } from "./holidays.ts";
 import { getSettings } from "./notifications.ts";
@@ -75,18 +76,18 @@ export function periodKeyForDate(workDate: string, cutoff: CutoffDays = DEFAULT_
   return periodKeyForCutoffDate(workDate, cutoff);
 }
 
-export async function isDateLocked(db: SqlDatabase, workDate: string): Promise<boolean> {
+export async function isDateLocked(db: SqlDatabase, workDate: string, scope: OpsTenantScope = defaultOpsScope()): Promise<boolean> {
   const cutoff = await salaryCutoffFromDb(db);
   const periodKey = periodKeyForDate(workDate, cutoff);
-  const lock = await db.first<{ period_key: string }>(
-    "SELECT period_key FROM month_locks WHERE period_key = ?",
-    [periodKey],
+  const lock = await sqlFromScope(db, scope).queryOne<{ period_key: string }>(
+    "SELECT period_key FROM month_locks WHERE tenant_id = ? AND period_key = ?",
+    [scope.tenantId, periodKey],
   );
   return lock !== null;
 }
 
-export async function assertDateNotLocked(db: SqlDatabase, workDate: string): Promise<void> {
-  if (await isDateLocked(db, workDate)) {
+export async function assertDateNotLocked(db: SqlDatabase, workDate: string, scope: OpsTenantScope = defaultOpsScope()): Promise<void> {
+  if (await isDateLocked(db, workDate, scope)) {
     const cutoff = await salaryCutoffFromDb(db);
     const periodKey = periodKeyForDate(workDate, cutoff);
     throw new ApiError(423, "MONTH_LOCKED", `Period ${periodKey} (${cutoff.startDay}–${cutoff.endDay} cycle) is locked.`);
@@ -98,6 +99,7 @@ export async function lockMonthPeriod(
   actor: SessionUser,
   periodKey: string,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ periodKey: string; cycleStart: string; cycleEnd: string; lockedBy: string; lockedAt: string }> {
   if (!canLockMonth(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Only HR, Admin, Superuser, or HM can lock a month period.");
@@ -105,12 +107,15 @@ export async function lockMonthPeriod(
   const cutoff = await salaryCutoffFromDb(db);
   const bounds = getCycleBounds(periodKey, cutoff);
   const lockedAt = now.toISOString();
-  await db.run(
-    `INSERT INTO month_locks (period_key, cycle_start, cycle_end, locked_by, locked_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(period_key) DO UPDATE SET locked_by = excluded.locked_by, locked_at = excluded.locked_at`,
-    [bounds.periodKey, bounds.cycleStart, bounds.cycleEnd, actor.uid, lockedAt],
+  const inserted = await sqlFromScope(db, scope).execute(
+    `INSERT INTO month_locks (tenant_id, period_key, cycle_start, cycle_end, locked_by, locked_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(tenant_id, period_key) DO UPDATE SET locked_by = excluded.locked_by, locked_at = excluded.locked_at`,
+    [scope.tenantId, bounds.periodKey, bounds.cycleStart, bounds.cycleEnd, actor.uid, lockedAt],
   );
+  if (inserted.changes < 1) {
+    throw new Error("Failed to write month_locks row");
+  }
   await appendAuditLog(db, {
     actorId: actor.uid,
     actorRole: actor.role,
@@ -128,11 +133,12 @@ export async function unlockMonthPeriod(
   actor: SessionUser,
   periodKey: string,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<void> {
   if (!isAdminLike(actor) && !hasRole(actor, "hr")) {
     throw new ApiError(403, "FORBIDDEN", "Only Admin, Superuser, or HR can unlock a period.");
   }
-  await db.run("DELETE FROM month_locks WHERE period_key = ?", [periodKey]);
+  await sqlFromScope(db, scope).execute("DELETE FROM month_locks WHERE tenant_id = ? AND period_key = ?", [scope.tenantId, periodKey]);
   await appendAuditLog(db, {
     actorId: actor.uid,
     actorRole: actor.role,
@@ -175,14 +181,16 @@ export async function upsertShift(
   actor: SessionUser,
   input: ShiftUpsertInput,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<ShiftRow> {
   if (!canManageRoster(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Not permitted to manage shifts.");
   }
+  const sql = sqlFromScope(db, scope);
   const code = String(input.code ?? "").trim().toUpperCase();
   if (!code) throw new ApiError(400, "INVALID_SHIFT_CODE", "Shift code is required.");
   if (code.length > 40) throw new ApiError(400, "INVALID_SHIFT_CODE", "Shift code must be 40 characters or fewer.");
-  const existing = await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [code]);
+  const existing = await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]);
   const department = (input.department ?? existing?.department ?? "") as Department;
   if (!isValidDepartment(department)) {
     throw new ApiError(400, "INVALID_DEPARTMENT", "Invalid department.");
@@ -217,10 +225,10 @@ export async function upsertShift(
   }
   const active = input.active === undefined ? (existing ? existing.active === 1 : true) : Boolean(input.active);
 
-  await db.run(
-    `INSERT INTO shifts (code, name, department, start_time, end_time, break_minutes, overnight, active, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(code) DO UPDATE SET
+  const written = await sql.execute(
+    `INSERT INTO shifts (tenant_id, code, name, department, start_time, end_time, break_minutes, overnight, active, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(tenant_id, code) DO UPDATE SET
        name = excluded.name,
        department = excluded.department,
        start_time = excluded.start_time,
@@ -229,8 +237,9 @@ export async function upsertShift(
        overnight = excluded.overnight,
        active = excluded.active,
        updated_at = excluded.updated_at`,
-    [code, name, department, startTime, endTime, breakMin, overnight ? 1 : 0, active ? 1 : 0, existing?.created_at ?? nowIso, nowIso],
+    [scope.tenantId, code, name, department, startTime, endTime, breakMin, overnight ? 1 : 0, active ? 1 : 0, existing?.created_at ?? nowIso, nowIso],
   );
+  if (written.changes < 1) throw new Error("Failed to write shift");
   await appendAuditLog(db, {
     actorId: actor.uid,
     actorRole: actor.role,
@@ -240,9 +249,9 @@ export async function upsertShift(
     details: { department, startTime, endTime, breakMinutes: breakMin, overnight, active },
     at: nowIso,
   });
-  const row = await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [code]);
+  const row = await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]);
   if (!row) throw new Error("Failed to read shift");
-  return row;
+  return omitTenantId(row as unknown as Record<string, unknown>) as unknown as ShiftRow;
 }
 
 /** Soft-deactivate a shift (active = 0). The row is kept so historical roster rows keep their shift code and times. */
@@ -251,17 +260,19 @@ export async function deactivateShift(
   actor: SessionUser,
   rawCode: string,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<ShiftRow> {
   if (!canManageRoster(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Not permitted to manage shifts.");
   }
+  const sql = sqlFromScope(db, scope);
   const code = String(rawCode ?? "").trim().toUpperCase();
-  const existing = code ? await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [code]) : null;
+  const existing = code ? await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]) : null;
   if (!existing) throw new ApiError(404, "SHIFT_NOT_FOUND", "Shift not found: " + code);
   assertCanManageShiftDepartment(actor, existing.department, existing.department);
   const nowIso = now.toISOString();
   if (existing.active === 1) {
-    await db.run("UPDATE shifts SET active = 0, updated_at = ? WHERE code = ?", [nowIso, code]);
+    await sql.execute("UPDATE shifts SET active = 0, updated_at = ? WHERE tenant_id = ? AND code = ?", [nowIso, scope.tenantId, code]);
     await appendAuditLog(db, {
       actorId: actor.uid,
       actorRole: actor.role,
@@ -272,14 +283,17 @@ export async function deactivateShift(
       at: nowIso,
     });
   }
-  const row = await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [code]);
+  const row = await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]);
   if (!row) throw new Error("Failed to read shift");
-  return row;
+  return omitTenantId(row as unknown as Record<string, unknown>) as unknown as ShiftRow;
 }
 
-export async function listShifts(db: SqlDatabase, includeInactive = false): Promise<ShiftRow[]> {
-  if (includeInactive) return db.all<ShiftRow>("SELECT * FROM shifts ORDER BY active DESC, code ASC");
-  return db.all<ShiftRow>("SELECT * FROM shifts WHERE active = 1 ORDER BY code ASC");
+export async function listShifts(db: SqlDatabase, includeInactive = false, scope: OpsTenantScope = defaultOpsScope()): Promise<ShiftRow[]> {
+  const sql = sqlFromScope(db, scope);
+  const rows = includeInactive
+    ? await sql.query<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? ORDER BY active DESC, code ASC", [scope.tenantId])
+    : await sql.query<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND active = 1 ORDER BY code ASC", [scope.tenantId]);
+  return rows.map((row) => omitTenantId(row as unknown as Record<string, unknown>) as unknown as ShiftRow);
 }
 
 // ============================================================================
@@ -291,11 +305,13 @@ export async function saveRosterDraft(
   actor: SessionUser,
   input: { uid: string; yearMonth: string; days: Record<string, RosterDayEntry> },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<RosterRow> {
   if (!canManageRoster(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Not permitted to edit rosters.");
   }
-  const user = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [input.uid]);
+  const sql = sqlFromScope(db, scope);
+  const user = await sql.queryOne<UserRecord>("SELECT * FROM users WHERE uid = ?", [input.uid]);
   if (!user) throw new ApiError(404, "USER_NOT_FOUND", "Staff member not found.");
   if (isNonStaff(user.role)) {
     throw new ApiError(400, "NON_STAFF_USER", "Admin and Superuser accounts cannot be rostered.");
@@ -314,49 +330,51 @@ export async function saveRosterDraft(
       throw new ApiError(400, "INVALID_DAY_TYPE", `Invalid roster dayType for ${dateKey}`);
     }
     if (entry.shiftCode) {
-      const shiftExists = await db.first<{ code: string }>("SELECT code FROM shifts WHERE code = ?", [entry.shiftCode]);
+      const shiftExists = await sql.queryOne<{ code: string }>("SELECT code FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, entry.shiftCode]);
       if (!shiftExists) {
         throw new ApiError(400, "UNKNOWN_SHIFT_CODE", `Unknown shift code: ${entry.shiftCode}`);
       }
     }
-    await assertDateNotLocked(db, dateKey);
+    await assertDateNotLocked(db, dateKey, scope);
   }
   if (entries.length === 0) {
-    const lock = await db.first<{ period_key: string }>("SELECT period_key FROM month_locks WHERE period_key = ?", [input.yearMonth]);
+    const lock = await sql.queryOne<{ period_key: string }>("SELECT period_key FROM month_locks WHERE tenant_id = ? AND period_key = ?", [scope.tenantId, input.yearMonth]);
     if (lock) throw new ApiError(423, "MONTH_LOCKED", `Period ${input.yearMonth} is locked.`);
   }
 
   const nowIso = now.toISOString();
-  const existing = await db.first<RosterRow>(
-    "SELECT * FROM rosters WHERE uid = ? AND year_month = ?",
-    [input.uid, input.yearMonth],
+  const existing = await sql.queryOne<RosterRow>(
+    "SELECT * FROM rosters WHERE tenant_id = ? AND uid = ? AND year_month = ?",
+    [scope.tenantId, input.uid, input.yearMonth],
   );
   const mergedDraft: Record<string, RosterDayEntry> = existing
     ? { ...(JSON.parse(existing.draft_days_json) as Record<string, RosterDayEntry>), ...input.days }
     : { ...input.days };
 
   if (existing) {
-    await db.run(
+    const updatedDraft = await sql.execute(
       `UPDATE rosters
        SET status = 'draft', draft_days_json = ?, version = version + 1, updated_at = ?
-       WHERE id = ?`,
-      [JSON.stringify(mergedDraft), nowIso, existing.id],
+       WHERE id = ? AND tenant_id = ?`,
+      [JSON.stringify(mergedDraft), nowIso, existing.id, scope.tenantId],
     );
+    if (updatedDraft.changes !== 1) throw new Error("Failed to update roster draft");
   } else {
-    const id = `${input.uid}_${input.yearMonth}`;
-    await db.run(
-      `INSERT INTO rosters (id, uid, year_month, department, status, draft_days_json, published_days_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'draft', ?, '{}', ?, ?)`,
-      [id, input.uid, input.yearMonth, user.department, JSON.stringify(mergedDraft), nowIso, nowIso],
+    const id = rosterRowId(scope.tenantId, input.uid, input.yearMonth);
+    const inserted = await sql.execute(
+      `INSERT INTO rosters (id, tenant_id, uid, year_month, department, status, draft_days_json, published_days_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'draft', ?, '{}', ?, ?)`,
+      [id, scope.tenantId, input.uid, input.yearMonth, user.department, JSON.stringify(mergedDraft), nowIso, nowIso],
     );
+    if (inserted.changes !== 1) throw new Error("Failed to insert roster draft");
   }
 
-  const updated = await db.first<RosterRow>(
-    "SELECT * FROM rosters WHERE uid = ? AND year_month = ?",
-    [input.uid, input.yearMonth],
+  const updated = await sql.queryOne<RosterRow>(
+    "SELECT * FROM rosters WHERE tenant_id = ? AND uid = ? AND year_month = ?",
+    [scope.tenantId, input.uid, input.yearMonth],
   );
   if (!updated) throw new Error("Failed to read roster");
-  return updated;
+  return omitTenantId(updated as unknown as Record<string, unknown>) as unknown as RosterRow;
 }
 
 export async function publishRoster(
@@ -364,39 +382,47 @@ export async function publishRoster(
   actor: SessionUser,
   input: { uids: string[]; yearMonth: string },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ publishedCount: number }> {
   if (!canManageRoster(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Not permitted to publish rosters.");
   }
+  const sql = sqlFromScope(db, scope);
   const nowIso = now.toISOString();
   let publishedCount = 0;
+  const publishedUids: string[] = [];
 
   for (const uid of input.uids) {
-    const row = await db.first<RosterRow>(
-      "SELECT * FROM rosters WHERE uid = ? AND year_month = ?",
-      [uid, input.yearMonth],
+    const row = await sql.queryOne<RosterRow>(
+      "SELECT * FROM rosters WHERE tenant_id = ? AND uid = ? AND year_month = ?",
+      [scope.tenantId, uid, input.yearMonth],
     );
-    if (!row) continue;
+    if (!row) {
+      console.error("roster.publish_skipped_missing", scope.tenantId, uid, input.yearMonth);
+      continue;
+    }
     if (!canAccessDepartment(actor, row.department)) {
       throw new ApiError(403, "FORBIDDEN_DEPT", "Cannot publish roster for another department.");
     }
     const draftDays = JSON.parse(row.draft_days_json || "{}") as Record<string, RosterDayEntry>;
     const dateKeys = Object.keys(draftDays);
     for (const d of dateKeys) {
-      await assertDateNotLocked(db, d);
+      await assertDateNotLocked(db, d, scope);
     }
     if (dateKeys.length === 0) {
-      const lock = await db.first<{ period_key: string }>("SELECT period_key FROM month_locks WHERE period_key = ?", [input.yearMonth]);
+      const lock = await sql.queryOne<{ period_key: string }>("SELECT period_key FROM month_locks WHERE tenant_id = ? AND period_key = ?", [scope.tenantId, input.yearMonth]);
       if (lock) throw new ApiError(423, "MONTH_LOCKED", `Period ${input.yearMonth} is locked.`);
     }
-    await db.run(
+    const published = await sql.execute(
       `UPDATE rosters
        SET status = 'published', published_days_json = draft_days_json, published_by = ?, published_at = ?,
            version = version + 1, updated_at = ?
-       WHERE id = ?`,
-      [actor.uid, nowIso, nowIso, row.id],
+       WHERE id = ? AND tenant_id = ?`,
+      [actor.uid, nowIso, nowIso, row.id, scope.tenantId],
     );
+    if (published.changes !== 1) throw new Error("Failed to publish roster row");
     publishedCount += 1;
+    publishedUids.push(uid);
   }
 
   await appendAuditLog(db, {
@@ -409,6 +435,29 @@ export async function publishRoster(
     at: nowIso,
   });
 
+  if (publishedCount > 0) {
+    const confirmed = await sql.query<RosterRow>(
+      `SELECT * FROM rosters WHERE tenant_id = ? AND year_month = ? AND uid IN (${publishedUids.map(() => "?").join(",")})`,
+      [scope.tenantId, input.yearMonth, ...publishedUids],
+    );
+    if (confirmed.length !== publishedCount) throw new Error("Failed to read published roster rows");
+    const maxVersion = confirmed.reduce((max, row) => Math.max(max, Number(row.version) || 0), 0);
+    await publishOpsEvent(scope, {
+      topic: "roster.confirmed",
+      idempotencyKey: opsEventKey("roster.confirmed", scope.tenantId, input.yearMonth, publishedUids.slice().sort().join(",") + ":" + maxVersion),
+      occurredAt: nowIso,
+      actorId: actor.uid,
+      payload: {
+        yearMonth: input.yearMonth,
+        uids: publishedUids,
+        publishedCount,
+        publishedBy: actor.uid,
+      },
+    });
+  } else {
+    console.error("roster.confirmed_skipped", scope.tenantId, input.yearMonth, "no roster rows published");
+  }
+
   return { publishedCount };
 }
 
@@ -417,6 +466,7 @@ export async function bulkAssignRoster(
   actor: SessionUser,
   input: { uids: string[]; yearMonth: string; dates: string[]; dayType: "W" | "R" | "PH"; shiftCode?: string },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ updatedCount: number }> {
   let updatedCount = 0;
   for (const uid of input.uids) {
@@ -424,7 +474,7 @@ export async function bulkAssignRoster(
     for (const d of input.dates) {
       days[d] = { dayType: input.dayType, shiftCode: input.shiftCode };
     }
-    await saveRosterDraft(db, actor, { uid, yearMonth: input.yearMonth, days }, now);
+    await saveRosterDraft(db, actor, { uid, yearMonth: input.yearMonth, days }, now, scope);
     updatedCount += 1;
   }
   return { updatedCount };
@@ -435,19 +485,21 @@ export async function copyLastWeekRoster(
   actor: SessionUser,
   input: { uids: string[]; targetWeekStart: string },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ copiedStaff: number }> {
   if (!canManageRoster(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Not permitted to copy rosters.");
   }
+  const sql = sqlFromScope(db, scope);
   let copiedStaff = 0;
   for (const uid of input.uids) {
     const daysByMonth = new Map<string, Record<string, RosterDayEntry>>();
     for (let i = 0; i < 7; i += 1) {
       const targetDate = addDays(input.targetWeekStart, i);
       const sourceDate = addDays(targetDate, -7);
-      const srcRoster = await db.first<RosterRow>(
-        "SELECT * FROM rosters WHERE uid = ? AND year_month = ?",
-        [uid, sourceDate.slice(0, 7)],
+      const srcRoster = await sql.queryOne<RosterRow>(
+        "SELECT * FROM rosters WHERE tenant_id = ? AND uid = ? AND year_month = ?",
+        [scope.tenantId, uid, sourceDate.slice(0, 7)],
       );
       if (!srcRoster) continue;
       const srcDays = JSON.parse(srcRoster.draft_days_json) as Record<string, RosterDayEntry>;
@@ -459,7 +511,7 @@ export async function copyLastWeekRoster(
       daysByMonth.set(ym, bucket);
     }
     for (const [yearMonth, days] of daysByMonth.entries()) {
-      await saveRosterDraft(db, actor, { uid, yearMonth, days }, now);
+      await saveRosterDraft(db, actor, { uid, yearMonth, days }, now, scope);
     }
     copiedStaff += 1;
   }
@@ -485,6 +537,7 @@ export async function resolveEffectiveDay(
   date: string,
   includeDraft = false,
   preloaded?: { holidays?: HolidayMap; roster?: RosterRow | null },
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<EffectiveDay> {
   if (user.resign_date && date > user.resign_date) {
     return { dayType: "NS", shiftCode: "", holidayName: null, resigned: true };
@@ -497,9 +550,9 @@ export async function resolveEffectiveDay(
   const holiday = holidays.get(date) ?? null;
   const roster = preloaded && "roster" in preloaded
     ? preloaded.roster ?? null
-    : await db.first<RosterRow>(
-        "SELECT * FROM rosters WHERE uid = ? AND year_month = ?",
-        [user.uid, date.slice(0, 7)],
+    : await sqlFromScope(db, scope).queryOne<RosterRow>(
+        "SELECT * FROM rosters WHERE tenant_id = ? AND uid = ? AND year_month = ?",
+        [scope.tenantId, user.uid, date.slice(0, 7)],
       );
   let entry: RosterDayEntry | undefined;
   if (roster) {
@@ -549,9 +602,10 @@ export async function listRosters(
   db: SqlDatabase,
   actor: SessionUser,
   options: { yearMonth?: string; uid?: string; department?: string } = {},
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<RosterRow[]> {
   if (options.yearMonth) getCycleBounds(options.yearMonth);
-  const rows = await db.all<RosterRow>("SELECT * FROM rosters ORDER BY year_month DESC, uid ASC");
+  const rows = await sqlFromScope(db, scope).query<RosterRow>("SELECT * FROM rosters WHERE tenant_id = ? ORDER BY year_month DESC, uid ASC", [scope.tenantId]);
   const isMgr = isManagerLike(actor);
   const isSup = hasRole(actor, "supervisor");
   return rows
@@ -564,7 +618,7 @@ export async function listRosters(
       // Ordinary staff: published rosters only
       return r.status === "published";
     })
-    .map((r) => (isMgr || isSup ? r : { ...r, draft_days_json: "{}" }));
+    .map((r) => omitTenantId((isMgr || isSup ? r : { ...r, draft_days_json: "{}" }) as unknown as Record<string, unknown>) as unknown as RosterRow);
 }
 
 export interface EffectiveRosterDay {
@@ -628,19 +682,21 @@ async function persistDailyShiftSnapshot(
   shiftCode: string,
   leaveType: string | null,
   lockedAt: string,
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<DailyShiftSnapshotRow> {
-  const insert = await db.run(
+  const sql = sqlFromScope(db, scope);
+  const insert = await sql.execute(
     `INSERT OR IGNORE INTO daily_shift_snapshots
-      (uid, work_date, calendar_code, day_type, shift_code, leave_type, locked_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [uid, workDate, calendarCode, dayType, shiftCode, leaveType, lockedAt],
+      (tenant_id, uid, work_date, calendar_code, day_type, shift_code, leave_type, locked_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [scope.tenantId, uid, workDate, calendarCode, dayType, shiftCode, leaveType, lockedAt],
   );
   if (insert.changes < 0) {
     throw new ApiError(500, "SNAPSHOT_WRITE_FAILED", "Could not lock the daily shift snapshot.");
   }
-  const stored = await db.first<DailyShiftSnapshotRow>(
-    "SELECT * FROM daily_shift_snapshots WHERE uid = ? AND work_date = ?",
-    [uid, workDate],
+  const stored = await sql.queryOne<DailyShiftSnapshotRow>(
+    "SELECT * FROM daily_shift_snapshots WHERE tenant_id = ? AND uid = ? AND work_date = ?",
+    [scope.tenantId, uid, workDate],
   );
   if (!stored) {
     throw new ApiError(500, "SNAPSHOT_READ_FAILED", "Daily shift snapshot was not stored.");
@@ -648,36 +704,37 @@ async function persistDailyShiftSnapshot(
   return stored;
 }
 
-export async function lockDailyShiftSnapshots(db: SqlDatabase, now = new Date()): Promise<{ locked: number }> {
+export async function lockDailyShiftSnapshots(db: SqlDatabase, now = new Date(), scope: OpsTenantScope = defaultOpsScope()): Promise<{ locked: number }> {
+  const sql = sqlFromScope(db, scope);
   const today = klParts(now).date;
   const yesterday = addDays(today, -1);
-  const users = await db.all<UserRecord>("SELECT * FROM users WHERE active = 1 AND pending = 0");
+  const users = await sql.query<UserRecord>("SELECT * FROM users WHERE active = 1 AND pending = 0");
   const holidays = await loadHolidayMap(db);
-  const leaves = await db.all<ApprovedLeaveSpan>(
-    "SELECT uid, leave_type, start_date, end_date FROM leave_requests WHERE status = 'approved' AND start_date <= ? AND end_date >= ?",
-    [yesterday, yesterday],
+  const leaves = await sql.query<ApprovedLeaveSpan>(
+    "SELECT uid, leave_type, start_date, end_date FROM leave_requests WHERE tenant_id = ? AND status = 'approved' AND start_date <= ? AND end_date >= ?",
+    [scope.tenantId, yesterday, yesterday],
   );
-  const ledgers = await db.all<LedgerShiftRow>(
-    "SELECT uid, work_date, day_type, shift_code FROM attendance_daily_ledger WHERE work_date = ?",
-    [yesterday],
+  const ledgers = await sql.query<LedgerShiftRow>(
+    "SELECT uid, work_date, day_type, shift_code FROM attendance_daily_ledger WHERE tenant_id = ? AND work_date = ?",
+    [scope.tenantId, yesterday],
   );
   const leaveByUid = new Map(leaves.map((l) => [l.uid, l]));
   const ledgerByUid = new Map(ledgers.map((l) => [l.uid, l]));
   let locked = 0;
   for (const user of users) {
     if (isNonStaff(user.role)) continue;
-    const existing = await db.first<DailyShiftSnapshotRow>(
-      "SELECT * FROM daily_shift_snapshots WHERE uid = ? AND work_date = ?",
-      [user.uid, yesterday],
+    const existing = await sql.queryOne<DailyShiftSnapshotRow>(
+      "SELECT * FROM daily_shift_snapshots WHERE tenant_id = ? AND uid = ? AND work_date = ?",
+      [scope.tenantId, user.uid, yesterday],
     );
     if (existing) continue;
     const leave = leaveByUid.get(user.uid);
     const leaveType = leave && leave.start_date <= yesterday && leave.end_date >= yesterday ? leave.leave_type : null;
-    const roster = await db.first<RosterRow>(
-      "SELECT * FROM rosters WHERE uid = ? AND year_month = ?",
-      [user.uid, yesterday.slice(0, 7)],
+    const roster = await sql.queryOne<RosterRow>(
+      "SELECT * FROM rosters WHERE tenant_id = ? AND uid = ? AND year_month = ?",
+      [scope.tenantId, user.uid, yesterday.slice(0, 7)],
     );
-    const eff = await resolveEffectiveDay(db, user, yesterday, false, { holidays, roster });
+    const eff = await resolveEffectiveDay(db, user, yesterday, false, { holidays, roster }, scope);
     const ledger = ledgerByUid.get(user.uid);
     const workedShift = ledger?.shift_code?.trim() || "";
     const calendarCode = calendarCodeFromResolved(
@@ -696,6 +753,7 @@ export async function lockDailyShiftSnapshots(db: SqlDatabase, now = new Date())
       workedShift || eff.shiftCode || "",
       leaveType,
       now.toISOString(),
+      scope,
     );
     locked += 1;
   }
@@ -737,29 +795,31 @@ export async function listEffectiveRoster(
   actor: SessionUser,
   yearMonth: string,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ yearMonth: string; dates: string[]; canEdit: boolean; staff: EffectiveRosterStaff[] }> {
+  const sql = sqlFromScope(db, scope);
   const dates = calendarMonthDates(yearMonth);
   const holidays = await loadHolidayMap(db);
-  const shifts = await db.all<ShiftRow>("SELECT * FROM shifts");
+  const shifts = await sql.query<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ?", [scope.tenantId]);
   const shiftByCode = new Map(shifts.map((s) => [s.code, s]));
-  const users = await db.all<UserRecord>("SELECT * FROM users WHERE active = 1 ORDER BY name ASC");
-  const rosterRows = await db.all<RosterRow>("SELECT * FROM rosters WHERE year_month = ?", [yearMonth]);
+  const users = await sql.query<UserRecord>("SELECT * FROM users WHERE active = 1 ORDER BY name ASC");
+  const rosterRows = await sql.query<RosterRow>("SELECT * FROM rosters WHERE tenant_id = ? AND year_month = ?", [scope.tenantId, yearMonth]);
   const rosterByUid = new Map(rosterRows.map((r) => [r.uid, r]));
   const canEdit = canManageRoster(actor);
   const hotelToday = klParts(now).date;
   const monthStart = dates[0];
   const monthEnd = dates[dates.length - 1];
-  const approvedLeaves = await db.all<ApprovedLeaveSpan>(
-    "SELECT uid, leave_type, start_date, end_date FROM leave_requests WHERE status = 'approved' AND start_date <= ? AND end_date >= ?",
-    [monthEnd, monthStart],
+  const approvedLeaves = await sql.query<ApprovedLeaveSpan>(
+    "SELECT uid, leave_type, start_date, end_date FROM leave_requests WHERE tenant_id = ? AND status = 'approved' AND start_date <= ? AND end_date >= ?",
+    [scope.tenantId, monthEnd, monthStart],
   );
-  const snapshots = await db.all<DailyShiftSnapshotRow>(
-    "SELECT * FROM daily_shift_snapshots WHERE work_date >= ? AND work_date <= ?",
-    [monthStart, monthEnd],
+  const snapshots = await sql.query<DailyShiftSnapshotRow>(
+    "SELECT * FROM daily_shift_snapshots WHERE tenant_id = ? AND work_date >= ? AND work_date <= ?",
+    [scope.tenantId, monthStart, monthEnd],
   );
-  const ledgers = await db.all<LedgerShiftRow>(
-    "SELECT uid, work_date, day_type, shift_code FROM attendance_daily_ledger WHERE work_date >= ? AND work_date <= ?",
-    [monthStart, monthEnd],
+  const ledgers = await sql.query<LedgerShiftRow>(
+    "SELECT uid, work_date, day_type, shift_code FROM attendance_daily_ledger WHERE tenant_id = ? AND work_date >= ? AND work_date <= ?",
+    [scope.tenantId, monthStart, monthEnd],
   );
   const snapshotKey = (uid: string, date: string) => uid + "|" + date;
   const snapshotByKey = new Map(snapshots.map((s) => [snapshotKey(s.uid, s.work_date), s]));
@@ -789,7 +849,7 @@ export async function listEffectiveRoster(
       }
     }
     for (const date of dates) {
-      const eff = await resolveEffectiveDay(db, u, date, includeDraft, { holidays, roster });
+      const eff = await resolveEffectiveDay(db, u, date, includeDraft, { holidays, roster }, scope);
       const shift = eff.shiftCode ? shiftByCode.get(eff.shiftCode) : undefined;
       const source: EffectiveRosterDay["source"] =
         eff.dayType === "NS" ? "ns" : eff.dayType === "PH" ? "holiday" : overrides[date] ? "override" : "pattern";
@@ -817,6 +877,7 @@ export async function listEffectiveRoster(
             workedShift || eff.shiftCode || "",
             leaveType,
             now.toISOString(),
+            scope,
           );
           snapshotByKey.set(snapshotKey(u.uid, date), snap);
         }
@@ -905,12 +966,14 @@ export async function listShiftAffectedStaff(
   rawCode: string,
   now = new Date(),
   actor?: SessionUser,
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ code: string; today: string; affectedStaff: AffectedShiftStaff[]; upcomingRosterEntries: number }> {
+  const sql = sqlFromScope(db, scope);
   const code = String(rawCode ?? "").trim().toUpperCase();
-  const shift = code ? await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [code]) : null;
+  const shift = code ? await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]) : null;
   if (!shift) throw new ApiError(404, "SHIFT_NOT_FOUND", "Shift not found: " + code);
   const today = klParts(now).date;
-  const users = await db.all<{ uid: string; staff_code: string | null; name: string; nickname?: string | null; department: string; default_shift_code: string }>(
+  const users = await sql.query<{ uid: string; staff_code: string | null; name: string; nickname?: string | null; department: string; default_shift_code: string }>(
     `SELECT uid, staff_code, name, nickname, department, default_shift_code FROM users
      WHERE active = 1 AND (resign_date IS NULL OR resign_date = '' OR resign_date >= ?)
      ORDER BY department, name`,
@@ -919,7 +982,7 @@ export async function listShiftAffectedStaff(
   const scopedUsers = actor && !seesAllDepartments(actor) ? users.filter((u) => canManageDepartment(actor, u.department)) : users;
   const activeByUid = new Map(scopedUsers.map((u) => [u.uid, u]));
   const upcoming = new Map<string, Set<string>>();
-  const rosters = await db.all<RosterJsonRow>("SELECT id, uid, draft_days_json, published_days_json FROM rosters");
+  const rosters = await sql.query<RosterJsonRow>("SELECT id, uid, draft_days_json, published_days_json FROM rosters WHERE tenant_id = ?", [scope.tenantId]);
   for (const r of rosters) {
     if (!activeByUid.has(r.uid)) continue;
     for (const json of [r.draft_days_json, r.published_days_json]) {
@@ -966,10 +1029,12 @@ export async function deactivateShiftWithReassignment(
   rawCode: string,
   reassignTo: string | null | undefined,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ shift: ShiftRow; reassignedStaff: number; reassignedRosterEntries: number; reassignedTo: string | null }> {
-  const info = await listShiftAffectedStaff(db, rawCode, now, actor);
+  const sql = sqlFromScope(db, scope);
+  const info = await listShiftAffectedStaff(db, rawCode, now, actor, scope);
   const code = info.code;
-  const existing = (await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [code]))!;
+  const existing = (await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]))!;
   if (!canManageRoster(actor)) throw new ApiError(403, "FORBIDDEN", "Not permitted to manage shifts.");
   assertCanManageShiftDepartment(actor, existing.department, existing.department);
 
@@ -979,7 +1044,7 @@ export async function deactivateShiftWithReassignment(
     if (target === code) {
       throw new ApiError(400, "INVALID_REASSIGN_SHIFT", "Choose a different shift to reassign staff to.");
     }
-    targetRow = await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [target]);
+    targetRow = await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, target]);
     if (!targetRow || targetRow.active !== 1) {
       throw new ApiError(400, "INVALID_REASSIGN_SHIFT", "Replacement shift " + target + " does not exist or is inactive.");
     }
@@ -1011,12 +1076,12 @@ export async function deactivateShiftWithReassignment(
     void res;
     // Today/upcoming roster entries in both draft and published JSON.
     // M037: Respect department scope AND month locks when reassigning roster entries
-    const lockedRows = await db.all<{ period_key: string }>("SELECT period_key FROM month_locks");
+    const lockedRows = await sql.query<{ period_key: string }>("SELECT period_key FROM month_locks WHERE tenant_id = ?", [scope.tenantId]);
     const lockedPeriods = new Set(lockedRows.map((x) => x.period_key));
     const salaryCutoff = await salaryCutoffFromDb(db);
     const rosters = seesAllDepartments(actor)
-      ? await db.all<RosterJsonRow>("SELECT id, uid, draft_days_json, published_days_json FROM rosters")
-      : await db.all<RosterJsonRow>("SELECT id, uid, draft_days_json, published_days_json FROM rosters WHERE department = ?", [existing.department]);
+      ? await sql.query<RosterJsonRow>("SELECT id, uid, draft_days_json, published_days_json FROM rosters WHERE tenant_id = ?", [scope.tenantId])
+      : await sql.query<RosterJsonRow>("SELECT id, uid, draft_days_json, published_days_json FROM rosters WHERE tenant_id = ? AND department = ?", [scope.tenantId, existing.department]);
     for (const r of rosters) {
       let changed = false;
       const rewrite = (json: string): string => {
@@ -1036,11 +1101,11 @@ export async function deactivateShiftWithReassignment(
       const draft = rewrite(r.draft_days_json);
       const published = rewrite(r.published_days_json);
       if (changed) {
-        await db.run("UPDATE rosters SET draft_days_json = ?, published_days_json = ?, version = version + 1, updated_at = ? WHERE id = ?", [draft, published, nowIso, r.id]);
+        await sql.execute("UPDATE rosters SET draft_days_json = ?, published_days_json = ?, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ?", [draft, published, nowIso, r.id, scope.tenantId]);
       }
     }
   }
-  const shift = await deactivateShift(db, actor, code, now);
+  const shift = await deactivateShift(db, actor, code, now, scope);
   if (targetRow) {
     await appendAuditLog(db, {
       actorId: actor.uid,

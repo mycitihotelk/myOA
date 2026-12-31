@@ -49,6 +49,10 @@ export function workflowDocId(tenantId: string): string {
   return tenantId === DEFAULT_TENANT_ID ? "current" : "current:" + tenantId;
 }
 
+export function rosterRowId(tenantId: string, uid: string, yearMonth: string): string {
+  return tenantId === DEFAULT_TENANT_ID ? uid + "_" + yearMonth : tenantId + ":" + uid + "_" + yearMonth;
+}
+
 export async function publishOpsEvent<T>(
   scope: OpsTenantScope,
   event: Omit<OpsEvent<T>, "version" | "tenantId" | "propertyId"> & { version?: 1 },

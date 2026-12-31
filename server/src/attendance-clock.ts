@@ -1,8 +1,9 @@
 import { appendAuditLog } from "./audit-log.ts";
 import { getHotelWifi, matchesHotelIp } from "./hotel-wifi.ts";
 import { addDays, ApiError, isValidHhMm, klDateTimeToUtc, klParts, type SqlDatabase } from "./db.ts";
-import { canAccessDepartment, canEditAttendance, isNonStaff } from "./rbac.ts";
+import { canAccessDepartment, canEditAttendance, canViewClockFailures, isNonStaff } from "./rbac.ts";
 import { assertDateNotLocked, isDateLocked, resolveEffectiveDay, type ShiftRow } from "./rosters.ts";
+import { defaultOpsScope, omitTenantId, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
 import type { SessionUser, UserRecord } from "./types.ts";
 import { hkClockOutAvailable, isHousekeepingAttendant } from "./hk-shift-window.ts";
 
@@ -137,7 +138,9 @@ export async function verifyLocationForPunch(
   geo: GeoPayload,
   now: Date,
   requestIp: string | null = null,
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<GeoCheckResult> {
+  const sql = sqlFromScope(db, scope);
   const safeGeo = geo ?? {};
   const flags: string[] = [];
   const wifi = await getHotelWifi(db);
@@ -157,12 +160,13 @@ export async function verifyLocationForPunch(
   const radiusM = onWifi ? Math.max(configuredRadius, WIFI_INDOOR_RADIUS_M) : configuredRadius;
   const maxAccuracy = onWifi ? WIFI_MAX_ACCURACY_M : MAX_ACCURACY_M;
   const logFailure = async (reasonCode: string, reasonMessage: string, distanceM: number | null) => {
-    await db.run(
+    await sql.execute(
       `INSERT INTO clock_failures
-        (id, uid, action, attempted_at, lat, lng, accuracy_m, distance_m, reason_code, reason_message, flags_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, tenant_id, uid, action, attempted_at, lat, lng, accuracy_m, distance_m, reason_code, reason_message, flags_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         crypto.randomUUID(),
+        scope.tenantId,
         user.uid,
         action,
         now.toISOString(),
@@ -232,10 +236,10 @@ export async function verifyLocationForPunch(
   }
 
   // Check impossible speed jump from previous punch
-  const lastPunch = await db.first<{ clock_in_lat: number | null; clock_in_lng: number | null; clock_in_at: string | null }>(
+  const lastPunch = await sql.queryOne<{ clock_in_lat: number | null; clock_in_lng: number | null; clock_in_at: string | null }>(
     `SELECT clock_in_lat, clock_in_lng, clock_in_at FROM attendance_daily_ledger
-     WHERE uid = ? AND clock_in_at IS NOT NULL ORDER BY clock_in_at DESC LIMIT 1`,
-    [user.uid],
+     WHERE tenant_id = ? AND uid = ? AND clock_in_at IS NOT NULL ORDER BY clock_in_at DESC LIMIT 1`,
+    [scope.tenantId, user.uid],
   );
   if (lastPunch?.clock_in_lat != null && lastPunch.clock_in_lng != null && lastPunch.clock_in_at) {
     const dtHours = (now.getTime() - new Date(lastPunch.clock_in_at).getTime()) / 3600_000;
@@ -294,11 +298,76 @@ export async function verifyLocationForPunch(
  * - Overnight clock-out past midnight (automatically closes yesterday's open punch)
  * - Shift-bounded normal hours & Q9 daily-hours review flag
  */
+export async function getAttendanceToday(
+  db: SqlDatabase,
+  actor: SessionUser,
+  now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
+) {
+  const sql = sqlFromScope(db, scope);
+  const kl = klParts(now);
+  const ledger = await sql.queryOne<Record<string, unknown>>(
+    "SELECT * FROM attendance_daily_ledger WHERE tenant_id = ? AND uid = ? AND work_date = ?",
+    [scope.tenantId, actor.uid, kl.date],
+  );
+  const openLedger = await sql.queryOne<{ work_date: string } & Record<string, unknown>>(
+    "SELECT * FROM attendance_daily_ledger WHERE tenant_id = ? AND uid = ? AND clock_in_at IS NOT NULL AND clock_out_at IS NULL ORDER BY work_date DESC LIMIT 1",
+    [scope.tenantId, actor.uid],
+  );
+  const hotelWifiActive = (await getHotelWifi(db)).ips.length > 0;
+  const yesterday = addDays(kl.date, -1);
+  const openIsCurrent = Boolean(openLedger && (openLedger.work_date === kl.date || openLedger.work_date === yesterday));
+  if (openLedger && !openIsCurrent) {
+    console.info("attendance.today skipped stale open ledger for clock card", { uid: actor.uid, workDate: openLedger.work_date, todayKl: kl.date });
+  }
+  if (!openIsCurrent && !ledger) {
+    console.info("attendance.today no open punch and no ledger for today; Clock In remains available", { uid: actor.uid, todayKl: kl.date });
+  }
+  const visible = (openIsCurrent ? openLedger : null) ?? ledger ?? null;
+  return {
+    workDate: kl.date,
+    serverTime: kl.time,
+    ledger: visible ? omitTenantId(visible) : null,
+    hotelWifiActive,
+  };
+}
+
+export async function listClockFailures(
+  db: SqlDatabase,
+  actor: SessionUser,
+  department: string | null,
+  scope: OpsTenantScope = defaultOpsScope(),
+) {
+  if (!canViewClockFailures(actor)) {
+    throw new ApiError(403, "FORBIDDEN", "Only managers (HOD, HR, HM, Admin, Superuser) may view failed/flagged GPS records.");
+  }
+  const sql = sqlFromScope(db, scope);
+  const rows = department
+    ? await sql.query<Record<string, unknown>>(
+        `SELECT cf.*, u.name AS staff_name, u.nickname AS staff_nickname, u.department
+         FROM clock_failures cf
+         JOIN users u ON u.uid = cf.uid
+         WHERE cf.tenant_id = ? AND u.department = ?
+         ORDER BY cf.attempted_at DESC LIMIT 100`,
+        [scope.tenantId, department],
+      )
+    : await sql.query<Record<string, unknown>>(
+        `SELECT cf.*, u.name AS staff_name, u.nickname AS staff_nickname, u.department
+         FROM clock_failures cf
+         LEFT JOIN users u ON u.uid = cf.uid
+         WHERE cf.tenant_id = ?
+         ORDER BY cf.attempted_at DESC LIMIT 100`,
+        [scope.tenantId],
+      );
+  return rows.map((row) => omitTenantId(row));
+}
+
 export async function recordClockPunch(
   db: SqlDatabase,
   actor: SessionUser,
   input: { action: "in" | "out"; geo: GeoPayload; earlyOutReason?: string; requestIp?: string | null },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{
   ledger: LedgerRow;
   workDate: string;
@@ -307,6 +376,7 @@ export async function recordClockPunch(
   gpsFlagged: boolean;
   reviewRequired: boolean;
 }> {
+  const sql = sqlFromScope(db, scope);
   if (input.action !== "in" && input.action !== "out") {
     throw new ApiError(400, "INVALID_ACTION", "Action must be 'in' or 'out'.");
   }
@@ -330,13 +400,13 @@ export async function recordClockPunch(
     throw new ApiError(403, "BEFORE_ATTENDANCE_START", `Attendance starts on ${user.attendance_starts_from}.`);
   }
 
-  const todayRow = await db.first<LedgerRow>(
-    "SELECT * FROM attendance_daily_ledger WHERE uid = ? AND work_date = ?",
-    [actor.uid, today],
+  const todayRow = await sql.queryOne<LedgerRow>(
+    "SELECT * FROM attendance_daily_ledger WHERE tenant_id = ? AND uid = ? AND work_date = ?",
+    [scope.tenantId, actor.uid, today],
   );
-  const yesterdayRow = await db.first<LedgerRow>(
-    "SELECT * FROM attendance_daily_ledger WHERE uid = ? AND work_date = ?",
-    [actor.uid, yesterday],
+  const yesterdayRow = await sql.queryOne<LedgerRow>(
+    "SELECT * FROM attendance_daily_ledger WHERE tenant_id = ? AND uid = ? AND work_date = ?",
+    [scope.tenantId, actor.uid, yesterday],
   );
 
   const openToday = Boolean(todayRow?.clock_in_at && !todayRow.clock_out_at);
@@ -347,15 +417,15 @@ export async function recordClockPunch(
     if (openYesterday) throw new ApiError(409, "PREVIOUS_SHIFT_OPEN", "You are still clocked in from yesterday. Please clock out first.");
     if (todayRow?.clock_out_at) throw new ApiError(409, "ALREADY_CLOCKED_OUT", "You have already completed your shift today.");
 
-    await assertDateNotLocked(db, today);
+    await assertDateNotLocked(db, today, scope);
 
-    const openOt = await db.first<{ id: string }>(
-      "SELECT id FROM ot_requests WHERE uid = ? AND ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL AND status NOT IN ('rejected','cancelled') LIMIT 1",
-      [actor.uid],
+    const openOt = await sql.queryOne<{ id: string }>(
+      "SELECT id FROM ot_requests WHERE tenant_id = ? AND uid = ? AND ot_clock_in_at IS NOT NULL AND ot_clock_out_at IS NULL AND status NOT IN ('rejected','cancelled') LIMIT 1",
+      [scope.tenantId, actor.uid],
     );
     if (openOt) throw new ApiError(409, "OT_STILL_OPEN", "Clock out of your open OT/EOT before clocking in for a regular shift.");
 
-    const clockInShift = await scheduledShiftForClockIn(db, user, now);
+    const clockInShift = await scheduledShiftForClockIn(db, user, now, scope);
     if (clockInShift && now.getTime() < clockInShift.startMs - SHIFT_CLOCK_IN_LEAD_MS) {
       const opensAt = klParts(new Date(clockInShift.startMs - SHIFT_CLOCK_IN_LEAD_MS)).time;
       throw new ApiError(409, "CLOCK_IN_NOT_OPEN", `Clock-in opens at ${opensAt} (2 hours before shift start)`);
@@ -364,11 +434,11 @@ export async function recordClockPunch(
     }
 
     // Block ordinary clock-in on approved full-day leave
-    const fullDayLeave = await db.first<{ id: string; leave_type: string }>(
+    const fullDayLeave = await sql.queryOne<{ id: string; leave_type: string }>(
       `SELECT id, leave_type FROM leave_requests
-       WHERE uid = ? AND status = 'approved' AND half_day IS NULL AND start_date <= ? AND end_date >= ?
+       WHERE tenant_id = ? AND uid = ? AND status = 'approved' AND half_day IS NULL AND start_date <= ? AND end_date >= ?
        LIMIT 1`,
-      [actor.uid, today, today],
+      [scope.tenantId, actor.uid, today, today],
     );
     if (fullDayLeave) {
       throw new ApiError(
@@ -378,11 +448,11 @@ export async function recordClockPunch(
       );
     }
 
-    const geoCheck = await verifyLocationForPunch(db, user, input.action, input.geo, now, input.requestIp ?? null);
+    const geoCheck = await verifyLocationForPunch(db, user, input.action, input.geo, now, input.requestIp ?? null, scope);
 
-    const resolved = await resolveEffectiveDay(db, user, today, false);
+    const resolved = await resolveEffectiveDay(db, user, today, false, undefined, scope);
     const shift = resolved.shiftCode
-      ? await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [resolved.shiftCode])
+      ? await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, resolved.shiftCode])
       : null;
 
     const lateGrace = await getLateGraceMinutes(db);
@@ -406,13 +476,13 @@ export async function recordClockPunch(
     const otMult = otMultiplierForDayType(dayType);
 
     if (todayRow) {
-      await db.run(
+      await sql.execute(
         `UPDATE attendance_daily_ledger
          SET clock_in_at = ?, clock_in_time = ?, clock_in_lat = ?, clock_in_lng = ?,
              clock_in_distance_m = ?, clock_in_accuracy_m = ?, clock_in_flags = ?,
              gps_flagged = MAX(gps_flagged, ?), review_required = MAX(review_required, ?),
              late_minutes = ?, version = version + 1, updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ? AND tenant_id = ?`,
         [
           kl.iso,
           kl.time,
@@ -426,17 +496,19 @@ export async function recordClockPunch(
           lateMinutes,
           kl.iso,
           id,
+          scope.tenantId,
         ],
       );
     } else {
-      await db.run(
+      await sql.execute(
         `INSERT INTO attendance_daily_ledger
-          (id, uid, work_date, day_type, shift_code, shift_start, shift_end, break_minutes,
+          (id, tenant_id, uid, work_date, day_type, shift_code, shift_start, shift_end, break_minutes,
            clock_in_at, clock_in_time, clock_in_lat, clock_in_lng, clock_in_distance_m, clock_in_accuracy_m, clock_in_flags,
            gps_flagged, review_required, late_minutes, ot_multiplier, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
+          scope.tenantId,
           actor.uid,
           today,
           dayType,
@@ -461,7 +533,7 @@ export async function recordClockPunch(
       );
     }
 
-    const saved = await db.first<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ?", [id]);
+    const saved = await sql.queryOne<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ? AND tenant_id = ?", [id, scope.tenantId]);
     if (!saved) throw new Error("Failed to read saved clock-in");
     await appendAuditLog(db, {
       actorId: actor.uid,
@@ -473,7 +545,7 @@ export async function recordClockPunch(
       at: kl.iso,
     });
     return {
-      ledger: saved,
+      ledger: omitTenantId(saved as unknown as Record<string, unknown>) as unknown as LedgerRow,
       workDate: today,
       overnightClosed: false,
       flags,
@@ -488,12 +560,12 @@ export async function recordClockPunch(
     throw new ApiError(409, "NOT_CLOCKED_IN", "You are not currently clocked in.");
   }
   const overnightClosed = !openToday && openYesterday;
-  await assertDateNotLocked(db, targetRow.work_date);
+  await assertDateNotLocked(db, targetRow.work_date, scope);
 
   const earlyReason = input.earlyOutReason === undefined ? null : String(input.earlyOutReason).trim().slice(0, 300);
   if (earlyReason === "") throw new ApiError(400, "EARLY_OUT_REASON_REQUIRED", "Enter a reason for the early clock-out.");
 
-  const geoCheck = await verifyLocationForPunch(db, user, input.action, input.geo, now, input.requestIp ?? null);
+  const geoCheck = await verifyLocationForPunch(db, user, input.action, input.geo, now, input.requestIp ?? null, scope);
 
   const workedMs = Math.max(0, now.getTime() - new Date(targetRow.clock_in_at).getTime());
   const rawMinutes = Math.round(workedMs / 60_000);
@@ -546,13 +618,13 @@ export async function recordClockPunch(
   }
   const gpsFlagged = targetRow.gps_flagged || (geoCheck.flagged ? 1 : 0);
 
-  await db.run(
+  await sql.execute(
     `UPDATE attendance_daily_ledger
      SET clock_out_at = ?, clock_out_time = ?, clock_out_lat = ?, clock_out_lng = ?,
          clock_out_distance_m = ?, clock_out_accuracy_m = ?, clock_out_flags = ?,
          gps_flagged = ?, review_required = ?,
          early_out_minutes = ?, early_out_reason = ?, normal_shift_hours = ?, version = version + 1, updated_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND tenant_id = ?`,
     [
       kl.iso,
       kl.time,
@@ -568,10 +640,11 @@ export async function recordClockPunch(
       normalShiftHours,
       kl.iso,
       targetRow.id,
+      scope.tenantId,
     ],
   );
 
-  const saved = await db.first<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ?", [targetRow.id]);
+  const saved = await sql.queryOne<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ? AND tenant_id = ?", [targetRow.id, scope.tenantId]);
   if (!saved) throw new Error("Failed to read saved clock-out");
   await appendAuditLog(db, {
     actorId: actor.uid,
@@ -592,7 +665,7 @@ export async function recordClockPunch(
     at: kl.iso,
   });
   return {
-    ledger: saved,
+    ledger: omitTenantId(saved as unknown as Record<string, unknown>) as unknown as LedgerRow,
     workDate: targetRow.work_date,
     overnightClosed,
     flags: outFlags,
@@ -620,15 +693,17 @@ export async function manualAdjustAttendance(
     reason: string;
   },
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<LedgerRow> {
   if (!canEditAttendance(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Only HOD, HR, HM, Admin, or Superuser can edit attendance.");
   }
+  const sql = sqlFromScope(db, scope);
   const reason = patch.reason?.trim() ?? "";
   if (!reason) {
     throw new ApiError(400, "REASON_REQUIRED", "A mandatory reason is required to adjust attendance.");
   }
-  const row = await db.first<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ?", [ledgerId]);
+  const row = await sql.queryOne<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ? AND tenant_id = ?", [ledgerId, scope.tenantId]);
   if (!row) throw new ApiError(404, "LEDGER_NOT_FOUND", "Attendance record not found.");
 
   // Block self-adjustment
@@ -636,7 +711,7 @@ export async function manualAdjustAttendance(
     throw new ApiError(403, "SELF_ADJUST_FORBIDDEN", "You cannot adjust your own attendance record.");
   }
 
-  await assertDateNotLocked(db, row.work_date);
+  await assertDateNotLocked(db, row.work_date, scope);
 
   const targetUser = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [row.uid]);
   if (targetUser && !canAccessDepartment(actor, targetUser.department)) {
@@ -689,12 +764,12 @@ export async function manualAdjustAttendance(
   const nextOt = patch.verifiedOtHours ?? row.verified_ot_hours;
   const nextExcused = patch.excused !== undefined ? (patch.excused ? 1 : 0) : row.excused;
 
-  await db.run(
+  await sql.execute(
     `UPDATE attendance_daily_ledger
      SET clock_in_at = ?, clock_in_time = ?, clock_out_at = ?, clock_out_time = ?, normal_shift_hours = ?, verified_ot_hours = ?,
          excused = ?, review_required = 0, adjusted_by = ?, adjusted_reason = ?, version = version + 1, updated_at = ?
-     WHERE id = ?`,
-    [nextInAt, nextIn, nextOutAt, nextOut, nextHours, nextOt, nextExcused, actor.uid, reason, nowIso, ledgerId],
+     WHERE id = ? AND tenant_id = ?`,
+    [nextInAt, nextIn, nextOutAt, nextOut, nextHours, nextOt, nextExcused, actor.uid, reason, nowIso, ledgerId, scope.tenantId],
   );
 
   await appendAuditLog(db, {
@@ -707,9 +782,9 @@ export async function manualAdjustAttendance(
     at: nowIso,
   });
 
-  const updated = await db.first<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ?", [ledgerId]);
+  const updated = await sql.queryOne<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ? AND tenant_id = ?", [ledgerId, scope.tenantId]);
   if (!updated) throw new Error("Failed to read updated ledger");
-  return updated;
+  return omitTenantId(updated as unknown as Record<string, unknown>) as unknown as LedgerRow;
 }
 
 function parseFlagList(raw: string | null | undefined): string[] {
@@ -730,10 +805,11 @@ async function scheduledShiftOnDate(
   db: SqlDatabase,
   user: UserRecord,
   date: string,
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ date: string; start: string; end: string; startMs: number; endMs: number } | null> {
-  const resolved = await resolveEffectiveDay(db, user, date, false);
+  const resolved = await resolveEffectiveDay(db, user, date, false, undefined, scope);
   if (resolved.dayType !== "W" || !resolved.shiftCode) return null;
-  const shift = await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [resolved.shiftCode]);
+  const shift = await sqlFromScope(db, scope).queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, resolved.shiftCode]);
   if (!shift || !isValidHhMm(shift.start_time) || !isValidHhMm(shift.end_time) || shift.start_time === shift.end_time) return null;
   const startMs = klDateTimeToUtc(date, shift.start_time).getTime();
   const endDate = windowCrossesMidnight(shift.start_time, shift.end_time) ? addDays(date, 1) : date;
@@ -745,12 +821,13 @@ export async function scheduledShiftForClockIn(
   db: SqlDatabase,
   user: UserRecord,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ date: string; start: string; end: string; startMs: number; endMs: number } | null> {
   const today = klParts(now).date;
   const yesterday = addDays(today, -1);
-  const prev = await scheduledShiftOnDate(db, user, yesterday);
+  const prev = await scheduledShiftOnDate(db, user, yesterday, scope);
   if (prev && windowCrossesMidnight(prev.start, prev.end) && now.getTime() < prev.endMs) return prev;
-  return scheduledShiftOnDate(db, user, today);
+  return scheduledShiftOnDate(db, user, today, scope);
 }
 
 function scheduledShiftEndUtc(workDate: string, startTime: string, endTime: string): Date {
@@ -774,12 +851,13 @@ function netShiftHours(clockInAt: string, clockOutAt: Date, breakMinutes: number
 async function resolveLedgerShiftTimes(
   db: SqlDatabase,
   row: LedgerRow,
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ start: string; end: string } | null> {
   if (row.shift_start && row.shift_end && isValidHhMm(row.shift_start) && isValidHhMm(row.shift_end) && row.shift_start !== row.shift_end) {
     return { start: row.shift_start, end: row.shift_end };
   }
   if (!row.shift_code) return null;
-  const shift = await db.first<ShiftRow>("SELECT * FROM shifts WHERE code = ?", [row.shift_code]);
+  const shift = await sqlFromScope(db, scope).queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, row.shift_code]);
   if (!shift || !isValidHhMm(shift.start_time) || !isValidHhMm(shift.end_time) || shift.start_time === shift.end_time) return null;
   return { start: shift.start_time, end: shift.end_time };
 }
@@ -787,11 +865,13 @@ async function resolveLedgerShiftTimes(
 export async function autoClockOutForgottenAfterMidnight(
   db: SqlDatabase,
   now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<{ closedPunches: number }> {
+  const sql = sqlFromScope(db, scope);
   const kl = klParts(now);
-  const openRows = await db.all<LedgerRow>(
-    "SELECT * FROM attendance_daily_ledger WHERE clock_in_at IS NOT NULL AND clock_out_at IS NULL AND work_date < ?",
-    [kl.date],
+  const openRows = await sql.query<LedgerRow>(
+    "SELECT * FROM attendance_daily_ledger WHERE tenant_id = ? AND clock_in_at IS NOT NULL AND clock_out_at IS NULL AND work_date < ?",
+    [scope.tenantId, kl.date],
   );
   if (openRows.length === 0) {
     console.info("auto_clock_out skipped: no previous-day open shift punches", { todayKl: kl.date });
@@ -806,12 +886,12 @@ export async function autoClockOutForgottenAfterMidnight(
       console.info("auto_clock_out skipped: ledger missing clock_in_at", { ledgerId: row.id, uid: row.uid });
       continue;
     }
-    if (await isDateLocked(db, row.work_date)) {
+    if (await isDateLocked(db, row.work_date, scope)) {
       console.info("auto_clock_out skipped: month locked", { ledgerId: row.id, uid: row.uid, workDate: row.work_date });
       continue;
     }
 
-    const times = await resolveLedgerShiftTimes(db, row);
+    const times = await resolveLedgerShiftTimes(db, row, scope);
     if (!times) {
       console.info("auto_clock_out skipped: scheduled shift end unknown", { ledgerId: row.id, uid: row.uid, workDate: row.work_date, shiftCode: row.shift_code });
       continue;
@@ -860,12 +940,12 @@ export async function autoClockOutForgottenAfterMidnight(
     if (!flags.includes(comment)) flags.push(comment);
     const hours = netShiftHours(row.clock_in_at, scheduledEnd, row.break_minutes, times.start, times.end);
 
-    const closeRes = await db.run(
+    const closeRes = await sql.execute(
       `UPDATE attendance_daily_ledger
        SET clock_out_at = ?, clock_out_time = ?, clock_out_flags = ?, auto_closed = 1, review_required = 1,
            normal_shift_hours = ?, adjusted_reason = ?, version = version + 1, updated_at = ?
-       WHERE id = ? AND clock_out_at IS NULL AND version = ?`,
-      [scheduledEnd.toISOString(), times.end, JSON.stringify(flags), hours, comment, nowIso, row.id, row.version],
+       WHERE id = ? AND tenant_id = ? AND clock_out_at IS NULL AND version = ?`,
+      [scheduledEnd.toISOString(), times.end, JSON.stringify(flags), hours, comment, nowIso, row.id, scope.tenantId, row.version],
     );
     if (closeRes.changes !== 1) {
       console.info("auto_clock_out skipped: concurrent clock-out already closed ledger", { ledgerId: row.id, uid: row.uid });
@@ -903,16 +983,18 @@ export async function autoClockOutForgottenAfterMidnight(
  * Auto-close forgotten attendance punches open for more than AUTO_CLOSE_HOURS (16h).
  * Respects month lock (never modifies frozen periods) and uses actual shift_end when known.
  */
-export async function autoCloseForgottenPunches(db: SqlDatabase, now = new Date()): Promise<{ closedPunches: number }> {
-  const openRows = await db.all<LedgerRow>(
-    "SELECT * FROM attendance_daily_ledger WHERE clock_in_at IS NOT NULL AND clock_out_at IS NULL",
+export async function autoCloseForgottenPunches(db: SqlDatabase, now = new Date(), scope: OpsTenantScope = defaultOpsScope()): Promise<{ closedPunches: number }> {
+  const sql = sqlFromScope(db, scope);
+  const openRows = await sql.query<LedgerRow>(
+    "SELECT * FROM attendance_daily_ledger WHERE tenant_id = ? AND clock_in_at IS NOT NULL AND clock_out_at IS NULL",
+    [scope.tenantId],
   );
   let closedPunches = 0;
   const nowIso = now.toISOString();
 
   for (const row of openRows) {
     if (!row.clock_in_at) continue;
-    if (await isDateLocked(db, row.work_date)) continue;
+    if (await isDateLocked(db, row.work_date, scope)) continue;
 
     const elapsedHours = (now.getTime() - new Date(row.clock_in_at).getTime()) / 3600_000;
     if (elapsedHours < AUTO_CLOSE_HOURS) continue;
@@ -938,12 +1020,12 @@ export async function autoCloseForgottenPunches(db: SqlDatabase, now = new Date(
       closedTime = klParts(closedAt).time;
     }
     // M029: Guard against overwriting a concurrent real clock-out
-    const closeRes = await db.run(
+    const closeRes = await sql.execute(
       `UPDATE attendance_daily_ledger
        SET clock_out_at = ?, clock_out_time = ?, clock_out_flags = ?, auto_closed = 1, review_required = 1,
            normal_shift_hours = 0, version = version + 1, updated_at = ?
-       WHERE id = ? AND clock_out_at IS NULL AND version = ?`,
-      [closedAt.toISOString(), closedTime, JSON.stringify(flags), nowIso, row.id, row.version],
+       WHERE id = ? AND tenant_id = ? AND clock_out_at IS NULL AND version = ?`,
+      [closedAt.toISOString(), closedTime, JSON.stringify(flags), nowIso, row.id, scope.tenantId, row.version],
     );
     if (closeRes.changes !== 1) continue;
 

@@ -3,6 +3,7 @@ import { ApiError, wrapD1 } from "./db.ts";
 import { createDefaultOpsEventBus } from "./framework/event-bus.ts";
 import { jsonResponse, readJsonObject, requireStaffActor, resolveSql, type OpsAppDeps } from "./ops-app-helpers.ts";
 import { mountOpsModuleRoutes } from "./ops-http.ts";
+import { mountWorkforceRoutes } from "./workforce-http.ts";
 import { handleRequest, type RouterEnv } from "./router.ts";
 import { createStaffRequest, decideStaffRequest, listStaffRequests } from "./staff-requests.ts";
 import type { MyoaEnv } from "./types.ts";
@@ -68,6 +69,7 @@ export function createOpsApp(deps: OpsAppDeps = {}) {
   });
 
   mountOpsModuleRoutes(app, deps);
+  mountWorkforceRoutes(app, deps);
 
   const fallback = async (c: { req: { raw: Request }; env: MyoaEnv }) => {
     const request = c.req.raw;

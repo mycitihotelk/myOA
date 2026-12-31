@@ -32,6 +32,17 @@ export function jsonResponse(request: Request, data: unknown, status = 200): Res
   });
 }
 
+export function csvResponse(request: Request, body: string, filename: string): Response {
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "content-type": "text/csv; charset=utf-8",
+      "content-disposition": `attachment; filename="${filename}"`,
+      ...corsHeaders(request),
+    },
+  });
+}
+
 export async function readJsonObject(request: Request): Promise<Record<string, unknown>> {
   let parsed: unknown;
   try {

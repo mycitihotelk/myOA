@@ -53,7 +53,7 @@ export async function listMyNotifications(db: SqlDatabase, actorOrUid: SessionUs
       `SELECT l.id, l.uid, u.name AS staff_name, u.nickname AS staff_nickname, u.department, l.leave_type, l.start_date, l.end_date, l.days, l.status, l.created_at
        FROM leave_requests l
        JOIN users u ON u.uid = l.uid
-       WHERE l.status IN ('pending_hod', 'pending_hm', 'pending_hr')
+       WHERE l.tenant_id = 'myciti' AND l.status IN ('pending_hod', 'pending_hm', 'pending_hr')
        ORDER BY l.created_at DESC LIMIT 30`,
     );
     for (const lv of pendingLeaves) {
@@ -91,7 +91,7 @@ export async function listMyNotifications(db: SqlDatabase, actorOrUid: SessionUs
       `SELECT o.id, o.uid, u.name AS staff_name, u.nickname AS staff_nickname, o.department, o.work_date, o.start_time, o.end_time, o.requested_minutes, o.status, o.created_at
        FROM ot_requests o
        JOIN users u ON u.uid = o.uid
-       WHERE o.status IN ('pending', 'pending_hod', 'pending_hm')
+       WHERE o.tenant_id = 'myciti' AND o.status IN ('pending', 'pending_hod', 'pending_hm')
        ORDER BY o.created_at DESC LIMIT 30`,
     );
     for (const ot of pendingOts) {
