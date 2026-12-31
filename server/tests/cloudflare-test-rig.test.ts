@@ -307,6 +307,40 @@ await runTest("slot and root API mutations appear in the action feed and XSS sta
   assert.equal(htmlText.includes("<script>alert(1)</script>"), false);
 });
 
+await runTest("rig workbench keeps two active phones, thumbnail switching, XSS escaping, and MYT feed times", async () => {
+  const f = await fixture(true);
+  const html = await f.call("/rig");
+  assert.equal(html.status, 200);
+  const htmlText = await html.text();
+  assert.match(htmlText, /id="phone-thumbs"/);
+  assert.match(htmlText, /phone-parked/);
+  assert.match(htmlText, /min-width: 0; flex: 1; max-width: 100%; text-overflow: ellipsis/);
+  const js = await f.call("/rig/rig.js");
+  assert.equal(js.status, 200);
+  const source = await js.text();
+  assert.equal(source.includes("innerHTML"), false);
+  assert.match(source, /textContent/);
+  assert.match(source, /const activeSlots = \[\]/);
+  assert.match(source, /function activateSlot\(slotId\)/);
+  assert.match(source, /function layoutPhones\(\)/);
+  assert.match(source, /phone-parked/);
+  assert.match(source, /data-stage/);
+  const layout = source.match(/function layoutPhones\(\) \{[\s\S]*?\n\}/);
+  assert.ok(layout, "layoutPhones missing from rig.js");
+  assert.equal(layout[0].includes("appendChild"), false);
+  assert.match(source, /Not signed in/);
+  assert.match(source, /activeSlots\[1\] = slotId/);
+  const activate = source.match(/function activateSlot\(slotId\) \{[\s\S]*?\n\}/);
+  assert.ok(activate, "activateSlot missing from rig.js");
+  assert.equal(activate[0].includes("iframe"), false);
+  assert.equal(activate[0].includes(".src"), false);
+  const formatter = source.match(/function formatFeedTimeMyt\(iso\) \{[\s\S]*?\n\}/);
+  assert.ok(formatter, "formatFeedTimeMyt missing from rig.js");
+  const formatFeedTimeMyt = new Function(formatter[0] + "; return formatFeedTimeMyt;")() as (iso: string) => string;
+  assert.equal(formatFeedTimeMyt("2026-12-31T05:14:52.677Z"), "31 Dec, 13:14:52 MYT");
+  assert.equal(formatFeedTimeMyt(""), "");
+});
+
 const failed = results.filter((r) => !r.pass);
 console.log("TOTAL " + results.length + " PASS " + (results.length - failed.length) + " FAIL " + failed.length);
 if (failed.length) process.exit(1);
