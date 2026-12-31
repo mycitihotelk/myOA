@@ -257,10 +257,21 @@ export async function assignOrUpdateRoomTask(
       `UPDATE housekeeping_tasks
        SET claimed_by = ?, claimed_at = COALESCE(claimed_at, ?), status = 'in_progress',
            started_at = ?, expected_finish_at = ?, version = version + 1, updated_at = ?
-       WHERE id = ? AND tenant_id = ?`,
-      [cleanerUid, nowIso, startedAt, expectedFinishAt, nowIso, taskId, scope.tenantId],
+       WHERE id = ? AND tenant_id = ?
+         AND status IN ('queued', 'claimed', 'in_progress')
+         AND (? = 1 OR claimed_by IS NULL OR claimed_by = ?)`,
+      [cleanerUid, nowIso, startedAt, expectedFinishAt, nowIso, taskId, scope.tenantId, isDispatcher ? 1 : 0, actor.uid],
     );
-    if (started.changes !== 1) throw new ApiError(409, "CONCURRENT_MODIFICATION", "Housekeeping task was modified concurrently. Please refresh.");
+    if (started.changes !== 1) {
+      const latest = await sql.queryOne<{ claimed_by: string | null }>(
+        "SELECT claimed_by FROM housekeeping_tasks WHERE id = ? AND tenant_id = ?",
+        [taskId, scope.tenantId],
+      );
+      if (latest?.claimed_by && latest.claimed_by !== actor.uid && !isDispatcher) {
+        throw new ApiError(409, "TASK_ALREADY_CLAIMED", "This room is assigned to another attendant.");
+      }
+      throw new ApiError(409, "CONCURRENT_MODIFICATION", "Housekeeping task was modified concurrently. Please refresh.");
+    }
     const roomStarted = await sql.execute(
       `UPDATE rooms SET cleanliness_status = 'in_progress', version = version + 1, updated_at = ? WHERE room_number = ? AND tenant_id = ?`,
       [nowIso, roomNumber, scope.tenantId],

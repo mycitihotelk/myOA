@@ -6,6 +6,6 @@
     "test": "node scripts/run-all-tests.mjs",
     "test:all": "node scripts/run-all-tests.mjs",
     "test-rig": "node test-rig/launch.mjs",
-    "test-rig:test": "node --experimental-strip-types test-rig/test-rig.test.ts"
+    "test-rig:test": "node --experimental-strip-types test-rig/test-rig.test.ts && node --experimental-strip-types test-rig/negative-suite.test.ts"
   }
 }

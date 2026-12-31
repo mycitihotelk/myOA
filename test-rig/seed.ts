@@ -19,6 +19,7 @@ export const SEEDED_STAFF: SeededStaff[] = [
   { uid: "rig-hod", name: "Rig HK Manager", nickname: "HOD", mobile: "0190000103", role: "hod", department: "Housekeeping", label: "HOD Manager" },
   { uid: "rig-hk-sup", name: "Rig HK Supervisor", nickname: "HK Sup", mobile: "0190000104", role: "supervisor", department: "Housekeeping", label: "HK Supervisor" },
   { uid: "rig-hk", name: "Rig HK Attendant", nickname: "HK", mobile: "0190000105", role: "staff", department: "Housekeeping", label: "HK Attendant" },
+  { uid: "rig-hk-2", name: "Rig HK Attendant 2", nickname: "HK2", mobile: "0190000108", role: "staff", department: "Housekeeping", label: "HK Attendant 2" },
   { uid: "rig-fo", name: "Rig Front Office", nickname: "FO", mobile: "0190000106", role: "staff", department: "Front Office", label: "Front Office" },
   { uid: "rig-mnt", name: "Rig Maintenance", nickname: "MNT", mobile: "0190000107", role: "staff", department: "Maintenance", label: "Maintenance" },
 ];
@@ -140,7 +141,26 @@ export async function seedTestRig(db: SqlDatabase, password: string, now = new D
     prepared: true,
     preparedBy: "rig-hk-sup",
     preparedAt: stamp,
-    stocked: { "Bedsheet Q": 16, "Bedsheet T": 8, "P.case": 24, "B.towel": 20, "B.mat": 12 },
+    stocked: {
+      "Bedsheet Q": 40,
+      "Bedsheet T": 20,
+      "Duvet Q": 20,
+      "Duvet T": 10,
+      "P.case": 40,
+      "B.towel": 40,
+      "B.mat": 20,
+      Coffee: 40,
+      Sugar: 40,
+      Tea: 40,
+      Creamer: 40,
+      Stirrer: 40,
+      Soap: 40,
+      "Bath gel": 40,
+      Shampoo: 40,
+      "Tissue roll": 40,
+      "Plastic bag (blue)": 40,
+      "Plastic bag (white)": 40,
+    },
   }));
   const workflow = {
     stores,
@@ -160,6 +180,14 @@ export async function seedTestRig(db: SqlDatabase, password: string, now = new D
     ["current", "myciti", JSON.stringify(workflow), stamp],
   );
   if (workflowWrite.changes !== 1) throw new Error("Failed to seed hk_workflow_state");
+
+  for (const uid of ["rig-hk", "rig-hk-2"]) {
+    const clocked = await db.run(
+      "INSERT INTO attendance_daily_ledger (id, tenant_id, uid, work_date, day_type, shift_code, shift_start, shift_end, break_minutes, clock_in_at, clock_in_time, clock_in_flags, created_at, updated_at) VALUES (?, 'myciti', ?, ?, 'W', 'HK-DAY', '08:00', '17:00', 60, ?, ?, '[]', ?, ?)",
+      [uid + "_" + today.date, uid, today.date, stamp, today.time, stamp, stamp],
+    );
+    if (clocked.changes !== 1) throw new Error("Failed to seed clock-in for " + uid);
+  }
 
   return SEEDED_STAFF;
 }
