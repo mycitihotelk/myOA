@@ -22,6 +22,7 @@ If `TEST_RIG_SEED_PASSWORD` is unset, the launcher uses `TestRig-Local-Only`. Ch
 | HOD Manager | 0190000103 |
 | HK Supervisor | 0190000104 |
 | HK Attendant | 0190000105 |
+| HK Attendant 2 | 0190000108 |
 | Front Office | 0190000106 |
 | Maintenance | 0190000107 |
 
@@ -39,9 +40,13 @@ Use **Reset Test DB** on the workbench, or `POST /rig-api/reset`. To start from 
 node test-rig/launch.mjs --snapshot path\to\backup.sql
 ```
 
+Floor linen stores are seeded with enough clean stock for two HK attendants to start rooms, compete on top-up, and submit end-shift counts. Both HK attendants start clocked in for the current MYT date.
+
 ## Tests
 
 ```
 npm run test-rig:test
 npm test
 ```
+
+`npm run test-rig:test` runs the original rig checks and the multi-user positive + negative suite in `test-rig/negative-suite.test.ts`. Unified `npm test` includes that command.

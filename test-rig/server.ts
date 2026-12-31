@@ -380,11 +380,6 @@ async function handleRigApi(
   }
 
   if (pathname === "/rig-api/reset" && (req.method || "GET") === "POST") {
-    if (runtime.resetting) {
-      sendJson(res, 409, { error: "RESET_IN_PROGRESS", message: "A reset is already running." });
-      return;
-    }
-    runtime.resetting = true;
     try {
       await runtime.mutationChain;
       runtime.store = await resetTestRigDatabase(runtime.store, {
@@ -398,8 +393,6 @@ async function handleRigApi(
     } catch (err) {
       console.error("test_rig.reset_failed", err instanceof Error ? err.message : String(err));
       sendJson(res, 500, { error: "RESET_FAILED", message: err instanceof Error ? err.message : "reset failed" });
-    } finally {
-      runtime.resetting = false;
     }
     return;
   }
@@ -500,6 +493,19 @@ export async function startTestRig(options: {
       if (pathname.startsWith("/rig-api/")) {
         if (pathname === "/rig-api/stream") {
           await handleRigApi(runtime, req, res, pathname, bodyBuf, lanUrls, localUrl);
+          return;
+        }
+        if (pathname === "/rig-api/reset" && (req.method || "GET") === "POST") {
+          if (runtime.resetting) {
+            sendJson(res, 409, { error: "RESET_IN_PROGRESS", message: "A reset is already running." });
+            return;
+          }
+          runtime.resetting = true;
+          try {
+            await enqueueDbWork(runtime, () => handleRigApi(runtime, req, res, pathname, bodyBuf, lanUrls, localUrl));
+          } finally {
+            runtime.resetting = false;
+          }
           return;
         }
         await enqueueDbWork(runtime, () => handleRigApi(runtime, req, res, pathname, bodyBuf, lanUrls, localUrl));
