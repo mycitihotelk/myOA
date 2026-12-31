@@ -128,6 +128,16 @@ import { extractAssignedRoomNumber, resolveRoomAlertRoute } from "./roomAlerts";
 import { CameraSetupBanner } from "./components/CameraSetupBanner";
 import { FloorTopUpScreen } from "./screens/FloorTopUpScreen";
 import { OnDutyScreen } from "./screens/OnDutyScreen";
+import {
+  isIosInstallTarget,
+  isStandaloneDisplay,
+  markAfterPasswordSetup,
+  readAfterPasswordSetup,
+  readInstallDismissed,
+  shouldShowInstallBanner,
+  writeInstallDismissed,
+  type BeforeInstallPromptEventLike,
+} from "./pwaInstall";
 
 interface TileDef {
   id: string;
@@ -336,6 +346,12 @@ export function App(){
   const [inviteToken, setInviteToken] = useState(initialAuthView === "invite" ? initialUrlToken : "");
   const [resetToken, setResetToken] = useState(initialAuthView === "reset" ? initialUrlToken : "");
   const [newPassword, setNewPassword] = useState("");
+  const deferredInstallPromptRef = useRef<BeforeInstallPromptEventLike | null>(null);
+  const [installPromptReady, setInstallPromptReady] = useState(false);
+  const [installDismissed, setInstallDismissed] = useState(() => readInstallDismissed());
+  const [installStandalone, setInstallStandalone] = useState(() => isStandaloneDisplay());
+  const [afterPasswordSetup, setAfterPasswordSetup] = useState(() => readAfterPasswordSetup());
+  const fromInviteOrReset = initialAuthView === "invite" || initialAuthView === "reset" || authView === "invite" || authView === "reset";
   const [loggedInStaffId, setLoggedInStaffId] = useState<string | null>(null);
   const [liveUser, setLiveUser] = useState<ServerUser | null>(null);
   const [impersonating, setImpersonating] = useState<ImpersonationState>({ active: false });
@@ -466,6 +482,7 @@ export function App(){
         name: su.name,
         nickname: (su.nickname || "").trim(),
         phone: su.mobile || "",
+        email: su.email || "",
         role: rId,
         assignedRoles: su.roles && su.roles.length > 0 ? su.roles : undefined,
         dept: dName,
@@ -776,9 +793,34 @@ export function App(){
   };
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPrompt = (event: Event) => {
+      event.preventDefault();
+      deferredInstallPromptRef.current = event as BeforeInstallPromptEventLike;
+      setInstallPromptReady(true);
+    };
+    const onInstalled = () => {
+      deferredInstallPromptRef.current = null;
+      setInstallPromptReady(false);
+      setInstallStandalone(true);
+    };
+    window.addEventListener("beforeinstallprompt", onPrompt);
+    window.addEventListener("appinstalled", onInstalled);
+    setInstallStandalone(isStandaloneDisplay());
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onPrompt);
+      window.removeEventListener("appinstalled", onInstalled);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!liveMode) return;
     if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
+      navigator.serviceWorker.register("/sw.js").catch((err) => {
+        console.error("pwa.sw_register_failed", err instanceof Error ? err.message : String(err));
+      });
+    } else {
+      console.error("pwa.sw_register_skipped", "service worker API unavailable");
     }
     let alive = true;
     apiMe()
@@ -1613,6 +1655,8 @@ export function App(){
       setNewPassword("");
       setInviteToken("");
       setAuthView("login");
+      markAfterPasswordSetup();
+      setAfterPasswordSetup(true);
       clearAuthUrlParams();
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : "Failed to accept invite.");
@@ -1635,6 +1679,8 @@ export function App(){
       setNewPassword("");
       setResetToken("");
       setAuthView("login");
+      markAfterPasswordSetup();
+      setAfterPasswordSetup(true);
       clearAuthUrlParams();
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : "Failed to reset password.");
@@ -1830,10 +1876,72 @@ export function App(){
     );
   }
 
+  const showInstallBanner = shouldShowInstallBanner({
+    standalone: installStandalone,
+    dismissed: installDismissed,
+    fromInviteOrReset,
+    afterPasswordSetup,
+  });
+  const iosInstall = isIosInstallTarget();
+  const installBanner = showInstallBanner ? (
+    <div className="box" data-testid="install-myoa-banner" style={{ marginBottom: 12, padding: 12 }}>
+      <strong className="small">{tx("Install MyOA App")}</strong>
+      {iosInstall ? (
+        <div className="small" data-testid="install-myoa-ios" style={{ margin: "6px 0 8px" }}>{tx("Tap Share → Add to Home Screen")}</div>
+      ) : (
+        <div className="small" style={{ margin: "6px 0 8px" }}>{tx("Install MyOA on this phone for one-tap access.")}</div>
+      )}
+      <div className="row-start" style={{ gap: 6, flexWrap: "wrap" }}>
+        {!iosInstall && (
+          <button
+            type="button"
+            className="btn blue sm"
+            data-testid="install-myoa-button"
+            disabled={!installPromptReady}
+            onClick={async () => {
+              const promptEvent = deferredInstallPromptRef.current;
+              if (!promptEvent) {
+                console.error("pwa.install_prompt_skipped", "beforeinstallprompt is not available");
+                return;
+              }
+              try {
+                await promptEvent.prompt();
+                const choice = await promptEvent.userChoice;
+                if (choice.outcome === "accepted") {
+                  setInstallStandalone(true);
+                } else {
+                  console.error("pwa.install_prompt_dismissed", choice.outcome);
+                }
+              } catch (err) {
+                console.error("pwa.install_prompt_failed", err instanceof Error ? err.message : String(err));
+              }
+              deferredInstallPromptRef.current = null;
+              setInstallPromptReady(false);
+            }}
+          >
+            {tx("Install App")}
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn grey sm"
+          data-testid="install-myoa-dismiss"
+          onClick={() => {
+            writeInstallDismissed();
+            setInstallDismissed(true);
+          }}
+        >
+          {tx("Dismiss")}
+        </button>
+      </div>
+    </div>
+  ) : null;
+
   if (signedOut) {
     return (
       <div className="app-shell">
         <div className="app-main" style={{ maxWidth: 440, margin: "28px auto", padding: 16 }}>
+          {installBanner}
           <div className="box" style={{ padding: 22 }}>
             <div style={{ textAlign: "center", marginBottom: 14 }}>
               <div style={{ fontSize: 30, marginBottom: 6 }}>🏨</div>
@@ -2171,6 +2279,8 @@ export function App(){
             })}
           </div>
         )}
+
+        {installBanner}
 
         {/* Auto-hiding Welcome Banner (3s) */}
         {showWelcome && (

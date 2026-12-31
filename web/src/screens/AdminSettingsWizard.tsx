@@ -32,7 +32,8 @@ import {
 import { alSplitOf, laborLawOf } from "../leaveAdmin";
 import { ImportCsvXlsx } from "../components/ImportCsvXlsx";
 import { V33AdminOpsPanel, HolidayAdminPanel } from "./V33ParityScreens";
-import { apiGetSettings, apiUpdateSetting, apiCreateMaintenanceInventory, apiUpdateMaintenanceInventory, apiUpdateUser, apiListShiftsForManage, apiSaveShift, apiDeactivateShift, apiShiftAffectedStaff, isLiveServerMode, ApiClientError, type ServerShift, type ShiftAffectedStaff } from "../apiClient";
+import { apiGetSettings, apiUpdateSetting, apiCreateMaintenanceInventory, apiUpdateMaintenanceInventory, apiUpdateUser, apiCreateUser, apiCreateInvite, apiResendInvite, apiCreatePasswordReset, apiListShiftsForManage, apiSaveShift, apiDeactivateShift, apiShiftAffectedStaff, isLiveServerMode, ApiClientError, type ServerShift, type ShiftAffectedStaff } from "../apiClient";
+import { buildStaffInviteMessage, buildWhatsAppInviteUrl, normalizeWhatsAppPhone, pageOrigin, staffSetupUrl } from "../whatsappInvite";
 import { cutoffPeriod, DEFAULT_OT_CUTOFF, DEFAULT_SALARY_CUTOFF, parseCutoffDays, type CutoffDays } from "../payrollCutoff";
 import { tr } from "../i18nV33";
 
@@ -882,6 +883,8 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
   const [newStaffCode, setNewStaffCode] = useState("");
   const [newStaffName, setNewStaffName] = useState("");
   const [newStaffNickname, setNewStaffNickname] = useState("");
+  const [newStaffMobile, setNewStaffMobile] = useState("");
+  const [newStaffEmail, setNewStaffEmail] = useState("");
   const [newStaffDept, setNewStaffDept] = useState<"Housekeeping" | "Front Office" | "Maintenance" | "Admin & Finance">("Housekeeping");
   const [newStaffRoles, setNewStaffRoles] = useState<AssignableRole[]>(["hk_staff"]);
   const [newStaffStart, setNewStaffStart] = useState("");
@@ -893,6 +896,19 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
   const [addUserError, setAddUserError] = useState("");
   const addUserBusyRef = useRef(false);
   const [editingStaffUid, setEditingStaffUid] = useState<string | null>(null);
+  const [editMobileDraft, setEditMobileDraft] = useState("");
+  const [editEmailDraft, setEditEmailDraft] = useState("");
+  const [savingContactUid, setSavingContactUid] = useState<string | null>(null);
+  const [inviteBusyUid, setInviteBusyUid] = useState<string | null>(null);
+  const [invitePanel, setInvitePanel] = useState<{
+    uid: string;
+    kind: "invite" | "reset";
+    url: string;
+    token: string;
+    waUrl: string;
+    missingMobile: boolean;
+    deliveredToOwner: boolean;
+  } | null>(null);
   const [editingRolesUid, setEditingRolesUid] = useState<string | null>(null);
   const [editingRolesDraft, setEditingRolesDraft] = useState<AssignableRole[]>([]);
   const [nicknameDrafts, setNicknameDrafts] = useState<Record<string, string>>({});
@@ -926,6 +942,130 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
   const [editLegalDraft, setEditLegalDraft] = useState("");
   const [savingRolesUid, setSavingRolesUid] = useState<string | null>(null);
   const availableRoleOptions = ASSIGNABLE_ROLE_META.filter((m) => m.id !== "superuser" || staff.role === "superuser");
+
+  const saveStaffContact = async (p: StaffAppState["people"][number]) => {
+    const mobile = editMobileDraft.trim();
+    const email = editEmailDraft.trim();
+    if (!mobile) {
+      console.error("admin.save_contact_skipped", "mobile number is required");
+      onToast(tx("Mobile Number") + " is required");
+      return;
+    }
+    if (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
+      console.error("admin.save_contact_skipped", "invalid email");
+      onToast(tx("Enter a valid email address."));
+      return;
+    }
+    setSavingContactUid(p.id);
+    try {
+      if (isLiveServerMode()) {
+        const updated = await apiUpdateUser(p.uid || p.id, { mobile, email: email || null });
+        if (!updated || !updated.user) throw new Error("User update did not return a profile.");
+      }
+      setSa((prev) => ({
+        ...prev,
+        people: prev.people.map((x) => (x.id === p.id ? { ...x, phone: mobile, email } : x)),
+      }));
+      onToast(tx("Contact details saved"));
+    } catch (err) {
+      console.error("admin.save_contact_failed", err instanceof Error ? err.message : String(err));
+      onToast("Could not save contact: " + (err instanceof Error ? err.message : String(err)));
+    } finally {
+      setSavingContactUid(null);
+    }
+  };
+
+  const copyStaffLink = async (url: string) => {
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) {
+        console.error("admin.copy_link_skipped", "clipboard API unavailable");
+        onToast(url);
+        return;
+      }
+      await navigator.clipboard.writeText(url);
+      onToast(tx("Link copied"));
+    } catch (err) {
+      console.error("admin.copy_link_failed", err instanceof Error ? err.message : String(err));
+      onToast("Could not copy the link");
+    }
+  };
+
+  const openWhatsAppInvite = (waUrl: string) => {
+    if (!waUrl) {
+      console.error("admin.whatsapp_open_skipped", "missing WhatsApp URL");
+      onToast(tx("Add a mobile number before sending a WhatsApp invite."));
+      return;
+    }
+    const opened = window.open(waUrl, "_blank", "noopener,noreferrer");
+    if (!opened) {
+      console.error("admin.whatsapp_popup_blocked", waUrl);
+      onToast(tx("Popup blocked. Tap Open WhatsApp to send the invite."));
+    }
+  };
+
+  const issueStaffAccessLink = async (p: StaffAppState["people"][number], preferred: "invite" | "reset") => {
+    if (inviteBusyUid) {
+      console.error("admin.invite_skipped", "invite already in progress");
+      return;
+    }
+    setInviteBusyUid(p.id);
+    try {
+      let kind: "invite" | "reset" = preferred;
+      let token = "";
+      let deliveredToOwner = false;
+      if (isLiveServerMode()) {
+        if (preferred === "invite") {
+          try {
+            const invited = await apiCreateInvite({ uid: p.uid || p.id });
+            token = String(invited.token || "");
+            if (!token) {
+              const resent = await apiResendInvite({ uid: p.uid || p.id });
+              token = String(resent.token || "");
+            }
+            kind = "invite";
+          } catch (err) {
+            const code = err instanceof ApiClientError ? err.code : "";
+            if (code !== "ALREADY_ACTIVE") throw err;
+            console.error("admin.invite_fallback_reset", p.uid || p.id);
+            kind = "reset";
+          }
+        }
+        if (kind === "reset" || preferred === "reset") {
+          const reset = await apiCreatePasswordReset({ uid: p.uid || p.id });
+          token = String(reset.token || "");
+          deliveredToOwner = Boolean(reset.deliveredToOwner) || !token;
+          kind = "reset";
+        }
+      } else {
+        token = "demo-" + preferred + "-" + Date.now();
+        kind = preferred;
+      }
+      if (!token && !deliveredToOwner) {
+        throw new Error("The server did not return a one-time token.");
+      }
+      const url = token ? staffSetupUrl(pageOrigin(), kind, token) : "";
+      const greeting = (p.nickname || "").trim() || p.name;
+      const message = buildStaffInviteMessage(greeting, url, tx("Tap the link to set your password and install MyOA on your phone."));
+      const phone = (p.phone || "").trim();
+      const waUrl = phone && url ? buildWhatsAppInviteUrl(phone, message) : "";
+      setInvitePanel({
+        uid: p.id,
+        kind,
+        url,
+        token,
+        waUrl,
+        missingMobile: !normalizeWhatsAppPhone(phone),
+        deliveredToOwner,
+      });
+      if (waUrl) openWhatsAppInvite(waUrl);
+      onToast(kind === "reset" ? tx("Password reset link is ready") : tx("WhatsApp invite is ready"));
+    } catch (err) {
+      console.error("admin.invite_failed", err instanceof Error ? err.message : String(err));
+      onToast((preferred === "reset" ? tx("Could not create the password reset") : tx("Could not create the invite link")) + ": " + (err instanceof Error ? err.message : String(err)));
+    } finally {
+      setInviteBusyUid(null);
+    }
+  };
   const [newShiftCode, setNewShiftCode] = useState("");
   const [newShiftName, setNewShiftName] = useState("");
   const [newShiftStart, setNewShiftStart] = useState("10:00");
@@ -967,7 +1107,10 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
   useEffect(() => {
     if (!editingStaffUid) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setEditingStaffUid(null);
+      if (e.key === "Escape") {
+        setEditingStaffUid(null);
+        setInvitePanel(null);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1315,6 +1458,8 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
             <input className="inp" placeholder={isLiveServerMode() ? tx("Staff Code (0001)") : tx("Staff Code (e.g. MC-0025)")} value={newStaffCode} onChange={(e) => setNewStaffCode(e.target.value)} />
             <input className="inp" placeholder={tx("Full Name")} value={newStaffName} onChange={(e) => setNewStaffName(e.target.value)} />
             <input className="inp" placeholder={tx("Nickname (shown in the app)")} aria-label={tx("Nickname")} data-testid="new-staff-nickname" value={newStaffNickname} onChange={(e) => setNewStaffNickname(e.target.value)} />
+            <input className="inp" placeholder={tx("Mobile Number")} aria-label={tx("Mobile Number")} data-testid="new-staff-mobile" value={newStaffMobile} onChange={(e) => setNewStaffMobile(e.target.value)} />
+            <input className="inp" placeholder={tx("Email")} aria-label={tx("Email")} data-testid="new-staff-email" value={newStaffEmail} onChange={(e) => setNewStaffEmail(e.target.value)} />
             <input className="inp" type="date" aria-label={tx("Start Date")} data-testid="new-staff-start-date" value={newStaffStart} onChange={(e) => { setNewStaffStart(e.target.value); if (e.target.value) setNewStaffAl(String(computeAnnualLeaveEntitlement(e.target.value, 2027))); }} />
             <select className="sel" aria-label={tx("Gender")} data-testid="new-staff-gender" value={newStaffGender} onChange={(e) => { const g = e.target.value; setNewStaffGender(g); if (g === "female") { setNewStaffMl("98"); setNewStaffPl("0"); } if (g === "male") { setNewStaffMl("0"); setNewStaffPl("7"); } }}>
               <option value="">{tx("Gender: Unset")}</option>
@@ -1367,30 +1512,47 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
           <button
             className="btn blue sm"
             data-testid="add-new-user-submit"
-            disabled={!newStaffCode.trim() || !newStaffName.trim() || newStaffRoles.length === 0}
-            onClick={ () => {
+            disabled={!newStaffCode.trim() || !newStaffName.trim() || !newStaffMobile.trim() || newStaffRoles.length === 0}
+            onClick={async () => {
               if (addUserBusyRef.current) {
                 console.error("admin.add_user_skipped", "submit already in progress");
                 return;
               }
-              if (!newStaffCode.trim() || !newStaffName.trim() || newStaffRoles.length === 0) {
-                console.error("admin.add_user_skipped", "missing staff code, name, or roles");
-                setAddUserError("Staff code, full name, and at least one role are required");
+              if (!newStaffCode.trim() || !newStaffName.trim() || !newStaffMobile.trim() || newStaffRoles.length === 0) {
+                console.error("admin.add_user_skipped", "missing staff code, name, mobile, or roles");
+                setAddUserError("Staff code, full name, mobile number, and at least one role are required");
                 return;
               }
               addUserBusyRef.current = true;
               try {
-              const uid = "att-man-" + Date.now();
               const nick = newStaffNickname.trim();
               const primaryMeta = getAssignableRoleMeta(newStaffRoles[0]);
               const resolvedDept = primaryMeta.dept !== "None" ? primaryMeta.dept : newStaffDept;
+              const mobile = newStaffMobile.trim();
+              const email = newStaffEmail.trim();
+              let uid = "att-man-" + Date.now();
+              if (isLiveServerMode()) {
+                const created = await apiCreateUser({
+                  staffCode: newStaffCode.trim(),
+                  name: newStaffName.trim(),
+                  mobile,
+                  email: email || null,
+                  roles: [...newStaffRoles],
+                  department: (resolvedDept === "Admin & Finance" ? "Management" : resolvedDept) as "Housekeeping" | "Front Office" | "Maintenance" | "Management" | "HR" | "Accounts",
+                  nickname: nick || null,
+                });
+                if (!created || !created.user || !created.user.uid) {
+                  throw new Error("User create did not return a profile.");
+                }
+                uid = created.user.uid;
+              }
               setSa((p) => ({
                 ...p,
                 people: [
                   ...p.people,
                   {
                     id: uid, uid, staffCode: newStaffCode.trim(), name: newStaffName.trim(), nickname: nick,
-                    phone: "", role: primaryMeta.roleId, assignedRoles: [...newStaffRoles],
+                    phone: mobile, email, role: primaryMeta.roleId, assignedRoles: [...newStaffRoles],
                     dept: resolvedDept, departmentId: deptToId(resolvedDept),
                     shift: "08:00–17:00", defaultShift: "08:00–17:00", defaultShiftCode: "STD", shiftType: "day",
                     active: true, autoBreakMin: 60, status: "Not in yet", mustChangePassword: true,
@@ -1409,6 +1571,8 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
               setNewStaffCode("");
               setNewStaffName("");
               setNewStaffNickname("");
+              setNewStaffMobile("");
+              setNewStaffEmail("");
               setNewStaffRoles(["hk_staff"]);
               onToast("Added staff member with assigned role(s)");
               setAddUserError("");
@@ -1502,6 +1666,8 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
                           <strong data-testid={"user-nick-" + p.id}>{(p.nickname || "").trim() || <span style={{ color: "#94a3b8", fontWeight: 600 }}>{tx("No nickname set")}</span>}</strong>
                           <div className="small user-legal-name" data-testid={"user-legal-name-" + p.id} style={{ color: "#334155" }}>{tx("Full name:")} {p.name}</div>
                           <div className="small" data-testid={"user-dept-" + p.id} style={{ color: "#64748b" }}>{p.dept}</div>
+                          <div className="small user-contact-line" data-testid={"user-mobile-" + p.id}>{(p.phone || "").trim() || tx("No mobile set")}</div>
+                          <div className="small user-contact-line" data-testid={"user-email-" + p.id}>{(p.email || "").trim() || tx("No email set")}</div>
                           <div className="small user-role-subtitle" data-testid={"user-subtitle-" + p.id} style={{ color: "#64748b" }}>{userRoleSubtitle(p)}</div>
                         </td>
                         <td className="ud-roles" data-label="Assigned Roles">
@@ -1550,9 +1716,28 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
                                     type="button"
                                     className="btn outline sm"
                                     data-testid={"edit-staff-" + p.id}
-                                    onClick={() => setEditingStaffUid(p.id)}
+                                    onClick={() => {
+                                      setEditingStaffUid(p.id);
+                                      setEditMobileDraft(p.phone || "");
+                                      setEditEmailDraft(p.email || "");
+                                      setInvitePanel(null);
+                                    }}
                                   >
                                     {tx("Edit")}
+                                  </button>
+                                <button
+                                    type="button"
+                                    className="btn outline sm"
+                                    data-testid={"invite-reset-" + p.id}
+                                    disabled={inviteBusyUid === p.id}
+                                    onClick={() => {
+                                      setEditingStaffUid(p.id);
+                                      setEditMobileDraft(p.phone || "");
+                                      setEditEmailDraft(p.email || "");
+                                      void issueStaffAccessLink(p, "invite");
+                                    }}
+                                  >
+                                    {tx("Invite / Reset")}
                                   </button>
                                 <button
                                     type="button"
@@ -1600,7 +1785,7 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
                                       onToast((nextActive ? "Reactivated " : "Deactivated ") + displayName(p));
                                     }}
                                   >
-                                    {p.active ? tx("Deactivate") : tx("Reactivate")}
+                                    {p.active ? tx("Deactivate") : tx("Activate")}
                                   </button>
                                 <button
                                     type="button"
@@ -1754,13 +1939,69 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
                 aria-label={tx("Edit Staff")}
                 data-testid="edit-staff-modal"
                 style={{ zIndex: 1100 }}
-                onClick={(e) => { if (e.target === e.currentTarget) setEditingStaffUid(null); }}
+                onClick={(e) => { if (e.target === e.currentTarget) { setEditingStaffUid(null); setInvitePanel(null); } }}
               >
                 <div className="modal-card" data-testid="edit-staff-form" onClick={(e) => e.stopPropagation()}>
                   <div className="row" style={{ marginBottom: 8 }}>
                     <strong className="small">{tx("Edit Staff")} · {displayName(p)}</strong>
-                    <button type="button" className="btn grey sm" aria-label={tx("Close")} data-testid="edit-staff-close" onClick={() => setEditingStaffUid(null)}>✕</button>
+                    <button type="button" className="btn grey sm" aria-label={tx("Close")} data-testid="edit-staff-close" onClick={() => { setEditingStaffUid(null); setInvitePanel(null); }}>✕</button>
                   </div>
+                  <div className="grid-2" style={{ gap: 6, marginBottom: 8 }}>
+                    <input className="inp" placeholder={tx("Mobile Number")} aria-label={tx("Mobile Number")} data-testid="edit-staff-mobile" value={editMobileDraft} onChange={(e) => setEditMobileDraft(e.target.value)} />
+                    <input className="inp" placeholder={tx("Email")} aria-label={tx("Email")} data-testid="edit-staff-email" value={editEmailDraft} onChange={(e) => setEditEmailDraft(e.target.value)} />
+                  </div>
+                  <div className="row-start" style={{ gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn blue sm"
+                      data-testid="edit-staff-save-contact"
+                      disabled={savingContactUid === p.id}
+                      onClick={() => { void saveStaffContact(p); }}
+                    >
+                      {savingContactUid === p.id ? tx("Saving...") : tx("Save Contact")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn outline sm"
+                      data-testid="edit-staff-invite-whatsapp"
+                      disabled={inviteBusyUid === p.id}
+                      onClick={() => { void issueStaffAccessLink(p, "invite"); }}
+                    >
+                      {tx("Invite via WhatsApp")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn outline sm"
+                      data-testid="edit-staff-password-reset"
+                      disabled={inviteBusyUid === p.id}
+                      onClick={() => { void issueStaffAccessLink(p, "reset"); }}
+                    >
+                      {tx("Set One-Time Password Reset")}
+                    </button>
+                  </div>
+                  {invitePanel && invitePanel.uid === p.id && (
+                    <div className="box soft" data-testid="staff-invite-panel" style={{ marginBottom: 8 }}>
+                      {invitePanel.deliveredToOwner ? (
+                        <div className="small">{tx("This reset was delivered to the account owner.")}</div>
+                      ) : (
+                        <>
+                          <div className="small" style={{ fontWeight: 700 }}>{invitePanel.kind === "reset" ? tx("One-time reset link") : tx("One-time link")}</div>
+                          <div className="small" data-testid="staff-invite-url" style={{ margin: "4px 0", overflowWrap: "anywhere" }}>{invitePanel.url}</div>
+                          {invitePanel.kind === "reset" && invitePanel.token && (
+                            <div className="small" data-testid="staff-reset-token" style={{ marginBottom: 6 }}>{tx("Reset token")}: {invitePanel.token}</div>
+                          )}
+                          <div className="row-start" style={{ gap: 6, flexWrap: "wrap" }}>
+                            <button type="button" className="btn outline sm" data-testid="staff-invite-copy" onClick={() => { void copyStaffLink(invitePanel.url); }}>{tx("Copy Link")}</button>
+                            {invitePanel.missingMobile ? (
+                              <div className="small" data-testid="staff-invite-missing-mobile">{tx("Add a mobile number before sending a WhatsApp invite.")}</div>
+                            ) : (
+                              <button type="button" className="btn green sm" data-testid="staff-invite-open-whatsapp" onClick={() => { openWhatsAppInvite(invitePanel.waUrl); }}>{invitePanel.kind === "reset" ? tx("Send via WhatsApp") : tx("Open WhatsApp")}</button>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
                   {canEditNickname && (
                     <div className="row" style={{ gap: 4, marginBottom: 8, flexWrap: "wrap" }}>
                       <input
@@ -1829,7 +2070,7 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
                     />
                   </div>
                   <div className="row-start" style={{ gap: 6, marginTop: 10 }}>
-                    <button type="button" className="btn grey sm" data-testid="edit-staff-cancel" onClick={() => setEditingStaffUid(null)}>{tx("Cancel")}</button>
+                    <button type="button" className="btn grey sm" data-testid="edit-staff-cancel" onClick={() => { setEditingStaffUid(null); setInvitePanel(null); }}>{tx("Cancel")}</button>
                   </div>
                 </div>
               </div>

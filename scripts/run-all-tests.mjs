@@ -47,6 +47,7 @@ const serverDir = path.join(root, "server");
 runSuite("framework-contract", "node", ["--experimental-strip-types", "tests/framework-contract.test.mjs"], serverDir);
 runSuite("skyshot-integration", "node", ["--experimental-strip-types", "tests/skyshot-integration.test.mjs"], serverDir);
 runSuite("staff-requests", "node", ["--experimental-strip-types", "tests/staff-requests.test.mjs"], serverDir);
+runSuite("user-contact-invite", "node", ["--experimental-strip-types", "tests/user-contact-invite.test.mjs"], serverDir);
 runSuite("on-duty", "node", ["--experimental-strip-types", "tests/on-duty.test.mjs"], serverDir);
 runSuite("live-pass-regressions", "node", ["--experimental-strip-types", "tests/live-pass-regressions.test.mjs"], serverDir);
 runSuite("backend", "node", ["--experimental-strip-types", "tests/myoa-backend.test.mjs"], serverDir);
@@ -69,6 +70,7 @@ runSuite(
 const repoRoot = root;
 runSuite("end-shift UI", "node", ["tests/end-shift-check-ui.test.mjs"], repoRoot);
 runSuite("add new user modal", "node", ["tests/add-new-user-modal.test.mjs"], repoRoot);
+runSuite("staff invite pwa", "node", ["tests/staff-invite-pwa.test.mjs"], repoRoot);
 runSuite("camera", "node", ["tests/production-photo-capture.test.mjs"], repoRoot);
 runSuite("room photos", "node", ["tests/room-photo-persistence.test.mjs"], repoRoot);
 runSuite("i18n", "node", ["tests/i18n-completeness.test.mjs"], repoRoot);

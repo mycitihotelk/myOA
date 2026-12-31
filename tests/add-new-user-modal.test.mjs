@@ -229,6 +229,8 @@ await withPage(async ({ evaluate }) => {
         cardClass: card && card.className,
         overflow: card && getComputedStyle(card).overflowY,
         nickname: !!document.querySelector("[data-testid='new-staff-nickname']"),
+        mobile: !!document.querySelector("[data-testid='new-staff-mobile']"),
+        email: !!document.querySelector("[data-testid='new-staff-email']"),
         start: !!document.querySelector("[data-testid='new-staff-start-date']"),
         gender: !!document.querySelector("[data-testid='new-staff-gender']"),
         roles: !!document.querySelector("[data-testid='add-user-roles-group']"),
@@ -242,6 +244,8 @@ await withPage(async ({ evaluate }) => {
     assert.match(opened.cardClass, /modal-card/);
     assert.equal(opened.overflow, "auto");
     assert.equal(opened.nickname, true);
+    assert.equal(opened.mobile, true);
+    assert.equal(opened.email, true);
     assert.equal(opened.start, true);
     assert.equal(opened.gender, true);
     assert.equal(opened.roles, true);
@@ -270,6 +274,7 @@ await withPage(async ({ evaluate }) => {
     await evaluate(`(() => { ${helpers}
       fill("input[placeholder='Staff Code (e.g. MC-0025)']", "MC-0099");
       fill("input[placeholder='Full Name']", "Modal Fail User");
+      fill("[data-testid='new-staff-mobile']", "0191234099");
     })()`);
     await evaluate(`document.querySelector("[data-testid='add-new-user-submit']").click()`);
     const failed = await evaluate(`({
@@ -288,6 +293,8 @@ await withPage(async ({ evaluate }) => {
       fill("input[placeholder='Staff Code (e.g. MC-0025)']", "MC-0098");
       fill("input[placeholder='Full Name']", "Modal Success User");
       fill("[data-testid='new-staff-nickname']", "ModalUser");
+      fill("[data-testid='new-staff-mobile']", "0191234098");
+      fill("[data-testid='new-staff-email']", "modal.user@myciti.test");
     })()`);
     await evaluate(`document.querySelector("[data-testid='add-new-user-submit']").click()`);
     const created = await evaluate(`({
@@ -338,6 +345,10 @@ await withPage(async ({ evaluate }) => {
         cardClass: card && card.className,
         overflow: card && getComputedStyle(card).overflowY,
         nickname: !!document.querySelector("[data-testid='nickname-input-${rowId}']"),
+        mobile: !!document.querySelector("[data-testid='edit-staff-mobile']"),
+        email: !!document.querySelector("[data-testid='edit-staff-email']"),
+        invite: !!document.querySelector("[data-testid='edit-staff-invite-whatsapp']"),
+        reset: !!document.querySelector("[data-testid='edit-staff-password-reset']"),
         saveNick: !!document.querySelector("[data-testid='nickname-save-${rowId}']"),
         al: !!document.querySelector("[data-testid='al-entitled-${rowId}']"),
         gender: !!document.querySelector("[data-testid='gender-${rowId}']"),
@@ -354,6 +365,10 @@ await withPage(async ({ evaluate }) => {
     assert.match(opened.cardClass, /modal-card/);
     assert.equal(opened.overflow, "auto");
     assert.equal(opened.nickname, true);
+    assert.equal(opened.mobile, true);
+    assert.equal(opened.email, true);
+    assert.equal(opened.invite, true);
+    assert.equal(opened.reset, true);
     assert.equal(opened.saveNick, true);
     assert.equal(opened.al, true);
     assert.equal(opened.gender, true);

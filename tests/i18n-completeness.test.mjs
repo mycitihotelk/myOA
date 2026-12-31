@@ -120,6 +120,8 @@ for (const l of NON_EN) {
   const translated = tr(l, "Edit Staff");
   check(l + " translates Edit Staff", translated !== "Edit Staff" && String(translated || "").trim().length > 0, translated);
   check(l + " translates Edit", tr(l, "Edit") !== "Edit" && String(tr(l, "Edit") || "").trim().length > 0, tr(l, "Edit"));
+  check(l + " translates Invite via WhatsApp", tr(l, "Invite via WhatsApp") !== "Invite via WhatsApp" && String(tr(l, "Invite via WhatsApp") || "").trim().length > 0, tr(l, "Invite via WhatsApp"));
+  check(l + " translates Install MyOA App", tr(l, "Install MyOA App") !== "Install MyOA App" && String(tr(l, "Install MyOA App") || "").trim().length > 0, tr(l, "Install MyOA App"));
 }
 check("no hardcoded JSX text remains outside i18n", hardcoded.length === 0, "count=" + hardcoded.length + " " + hardcoded.slice(0, 10).join(" | "));
 

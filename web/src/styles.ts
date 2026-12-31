@@ -547,6 +547,7 @@ label.btn.photobtn { position: relative; overflow: hidden; }
 .tbl tr:last-child td { border-bottom: 0; }
 table.users-dir-table td.ud-code { white-space: nowrap; }
 table.users-dir-table td.ud-actions .btn, table.users-dir-table td.ud-roles .role-badge, table.users-dir-table td.ud-status .pill { white-space: nowrap; }
+.user-contact-line { color: #64748b; }
 
 /* KPI Stat */
 .kpi-card {
