@@ -52,6 +52,7 @@ runSuite("live-pass-regressions", "node", ["--experimental-strip-types", "tests/
 runSuite("backend", "node", ["--experimental-strip-types", "tests/myoa-backend.test.mjs"], serverDir);
 runSuite("comments", "node", ["--experimental-strip-types", "tests/comments-1-6.test.mjs"], serverDir);
 runSuite("top-up duty", "node", ["--experimental-strip-types", "tests/topup-duty.test.mjs"], serverDir);
+runSuite("cloudflare-test-rig", "node", ["--experimental-strip-types", "tests/cloudflare-test-rig.test.ts"], serverDir);
 runSuite(
   "audit-independent-api",
   "node",

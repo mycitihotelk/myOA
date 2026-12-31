@@ -159,6 +159,7 @@ export interface MyoaEnv {
   MYOA_BACKUP_SECRET?: string;
   MYOA_CRON_SECRET?: string;
   EZEE_SYNC_TOKEN?: string;
+  TEST_RIG_ENABLED?: string;
 }
 
 /** GR-106: MyOA shows staff nicknames. Falls back to the legal/full name only when no nickname is set. */

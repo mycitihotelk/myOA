@@ -1,0 +1,449 @@
+export const TEST_RIG_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MyOA Cloudflare Test Rig</title>
+  <style>
+    :root { --pri:#1d78f2; --ink:#0b1730; --mut:#475569; --line:#cfe0f7; --bg:#e8eef7; --card:#fff; --danger:#b91c1c; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; }
+    body { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+    .topbar { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 14px 18px; background: #0f172a; color: #e2e8f0; flex-wrap: wrap; }
+    .topbar h1 { margin: 0; font-size: 20px; }
+    .sub { margin: 4px 0 0; color: #94a3b8; font-size: 13px; }
+    .clockbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 18px; background: #1e293b; color: #e2e8f0; }
+    .clockbar strong { font-size: 18px; }
+    .badge { background: #0ea5e9; color: #082f49; border-radius: 999px; padding: 2px 10px; font-weight: 700; }
+    button { border: 0; background: var(--pri); color: white; border-radius: 8px; padding: 8px 12px; cursor: pointer; font-weight: 600; }
+    button.ghost { background: #334155; }
+    button.danger { background: var(--danger); }
+    input { border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 12px; padding: 12px; }
+    .phones-pane, .monitor, .gate { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+    .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+    .phone-grid { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 8px; }
+    .phone { width: 390px; flex: 0 0 390px; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: #0f172a; }
+    .phone-head { display: flex; gap: 6px; align-items: center; padding: 8px; background: #1e293b; color: #e2e8f0; }
+    .phone iframe { width: 390px; height: 844px; border: 0; background: white; }
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+    .tab { background: #e2e8f0; color: #0f172a; }
+    .tab.active { background: var(--pri); color: white; }
+    .tab-panel { display: none; max-height: 80vh; overflow: auto; }
+    .tab-panel.active { display: block; }
+    .feed { list-style: none; padding: 0; margin: 0; }
+    .feed li { border-bottom: 1px solid var(--line); padding: 8px 0; }
+    .muted { color: var(--mut); }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { border-bottom: 1px solid var(--line); text-align: left; padding: 4px; vertical-align: top; }
+    .hidden { display: none; }
+    .error { color: var(--danger); }
+    @media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>MyOA Cloudflare Test Rig</h1>
+      <p class="sub">Live myoa-test workbench with isolated mobile slots and a shared simulated clock</p>
+    </div>
+    <form id="login-form" class="toolbar">
+      <input id="login-mobile" name="mobile" placeholder="Manager mobile" autocomplete="username" />
+      <input id="login-password" name="password" type="password" placeholder="Password" autocomplete="current-password" />
+      <button type="submit">Sign in</button>
+      <button type="button" id="logout-btn" class="ghost">Sign out</button>
+    </form>
+  </header>
+  <div id="gate" class="gate">
+    <p>Sign in as Hotel Manager, Admin, or Superuser to open the workbench. Staff on phones and remote PCs can still use the main app URL.</p>
+    <p id="gate-error" class="error"></p>
+  </div>
+  <div id="workbench" class="hidden">
+    <div class="clockbar">
+      <strong id="clock-display">…</strong>
+      <span id="clock-offset" class="badge">live</span>
+      <button type="button" data-advance="30">+30 min</button>
+      <button type="button" data-advance="60">+1 hr</button>
+      <button type="button" data-advance="480">+8 hr</button>
+      <button type="button" id="clock-reset" class="ghost">Reset to Now</button>
+      <button type="button" id="clear-feed" class="ghost">Clear feed</button>
+      <button type="button" id="reset-ops" class="danger">Reset ops</button>
+    </div>
+    <main class="layout">
+      <section class="phones-pane">
+        <div class="toolbar">
+          <button type="button" id="add-phone">+ Add Phone</button>
+          <span id="phone-count" class="muted"></span>
+        </div>
+        <div id="phone-grid" class="phone-grid"></div>
+      </section>
+      <aside class="monitor">
+        <div class="tabs">
+          <button type="button" class="tab active" data-tab="feed">What Just Happened</button>
+          <button type="button" class="tab" data-tab="inventory">Inventory</button>
+          <button type="button" class="tab" data-tab="workflows">Workflows</button>
+          <button type="button" class="tab" data-tab="onduty">On Duty</button>
+        </div>
+        <div id="tab-feed" class="tab-panel active"><ol id="feed-list" class="feed"></ol></div>
+        <div id="tab-inventory" class="tab-panel"><div id="inventory-view"></div></div>
+        <div id="tab-workflows" class="tab-panel"><div id="workflow-view"></div></div>
+        <div id="tab-onduty" class="tab-panel"><div id="onduty-view"></div></div>
+      </aside>
+    </main>
+  </div>
+  <script src="/rig/rig.js"></script>
+</body>
+</html>`;
+
+export const TEST_RIG_JS = `const gate = document.getElementById("gate");
+const workbench = document.getElementById("workbench");
+const gateError = document.getElementById("gate-error");
+const phoneGrid = document.getElementById("phone-grid");
+const feedList = document.getElementById("feed-list");
+const inventoryView = document.getElementById("inventory-view");
+const workflowView = document.getElementById("workflow-view");
+const ondutyView = document.getElementById("onduty-view");
+const phoneCount = document.getElementById("phone-count");
+const clockDisplay = document.getElementById("clock-display");
+const clockOffset = document.getElementById("clock-offset");
+
+let staff = [];
+let nextSlot = 1;
+let lastEventId = 0;
+let feedItems = [];
+const phones = [];
+
+function el(tag, attrs, text) {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "className") node.className = v;
+      else node.setAttribute(k, v);
+    }
+  }
+  if (text !== undefined) node.textContent = String(text);
+  return node;
+}
+
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function stockText(stock) {
+  const entries = Object.entries(stock || {}).filter(([, n]) => Number(n) !== 0);
+  if (!entries.length) return "none";
+  return entries.map(([k, v]) => k + " " + v).join(", ");
+}
+
+function renderInventory(snapshot) {
+  clear(inventoryView);
+  if (!snapshot) {
+    inventoryView.appendChild(el("p", { className: "muted" }, "No inventory snapshot yet."));
+    return;
+  }
+  const stores = [snapshot.mainStore, ...(snapshot.floorStores || [])];
+  for (const store of stores) {
+    inventoryView.appendChild(el("h2", null, store.name || "Store"));
+    const table = el("table");
+    const body = el("tbody");
+    const rows = [
+      ["Clean", stockText(store.clean)],
+      ["Dirty", stockText(store.dirty)],
+      ["Stained", stockText(store.stained)],
+      ["Top-up duties", (store.topUpDuties || []).map((d) => (d.assignedTo || "") + " · " + (d.status || "")).join("; ") || "none"],
+    ];
+    for (const [label, value] of rows) {
+      const tr = el("tr");
+      tr.appendChild(el("th", null, label));
+      tr.appendChild(el("td", null, value));
+      body.appendChild(tr);
+    }
+    table.appendChild(body);
+    inventoryView.appendChild(table);
+  }
+}
+
+function addTable(parent, title, headers, rows) {
+  parent.appendChild(el("h2", null, title));
+  const table = el("table");
+  if (headers) {
+    const thead = el("thead");
+    const tr = el("tr");
+    for (const h of headers) tr.appendChild(el("th", null, h));
+    thead.appendChild(tr);
+    table.appendChild(thead);
+  }
+  const tbody = el("tbody");
+  if (!rows.length) {
+    const tr = el("tr");
+    const td = el("td", { colspan: String((headers || ["x"]).length) }, "None");
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  } else {
+    for (const row of rows) {
+      const tr = el("tr");
+      for (const cell of row) tr.appendChild(el("td", null, cell));
+      tbody.appendChild(tr);
+    }
+  }
+  table.appendChild(tbody);
+  parent.appendChild(table);
+}
+
+function renderWorkflows(snapshot) {
+  clear(workflowView);
+  if (!snapshot) {
+    workflowView.appendChild(el("p", { className: "muted" }, "No workflow snapshot yet."));
+    return;
+  }
+  addTable(workflowView, "Rooms", ["Room", "Floor", "Occupancy", "Clean", "Inspect"], (snapshot.rooms || []).map((r) => [r.roomNumber, "F" + r.floor, r.occupancy, r.cleanliness, r.inspection]));
+  addTable(workflowView, "Cleaning queue", ["Room", "Kind", "Code"], (snapshot.cleaningQueue || []).map((q) => [q.room, q.kind, q.code]));
+  addTable(workflowView, "Maintenance", ["Ticket", "Status"], (snapshot.maintenance || []).map((p) => [p.label, p.status]));
+  addTable(workflowView, "Guest requests", ["Request", "Status"], (snapshot.guestRequests || []).map((p) => [p.label, p.status]));
+  addTable(workflowView, "Staff requests", ["Request", "Status"], (snapshot.staffRequests || []).map((p) => [p.label, p.status]));
+}
+
+function renderOnDuty(snapshot) {
+  clear(ondutyView);
+  addTable(ondutyView, "On Duty", ["Name", "Role", "Department", "In"], ((snapshot && snapshot.clockIns) || []).map((c) => [c.name, c.role, c.department, c.clockInTime]));
+}
+
+function renderFeed(items) {
+  clear(feedList);
+  const rows = [...(items || [])].reverse();
+  if (!rows.length) {
+    feedList.appendChild(el("li", { className: "muted" }, "Waiting for the first staff action."));
+    return;
+  }
+  for (const item of rows) {
+    const li = el("li");
+    li.appendChild(el("div", { className: "muted" }, (item.simulatedAt || item.at || "") + (item.slotId ? " · slot " + item.slotId : "") + " · HTTP " + item.status));
+    li.appendChild(el("div", null, (item.actorNickname || item.actorName || "Anonymous") + " · " + (item.actorRole || "unknown") + " · " + item.method + " " + item.path));
+    li.appendChild(el("div", null, item.summary || ""));
+    const ul = el("ul");
+    for (const change of item.changes || []) ul.appendChild(el("li", null, change));
+    li.appendChild(ul);
+    feedList.appendChild(li);
+  }
+}
+
+function applyClock(clock) {
+  if (!clock) return;
+  clockDisplay.textContent = clock.mytDisplay || clock.simulatedNowIso || "";
+  clockOffset.textContent = clock.offsetBadge || "live";
+}
+
+function applyState(state) {
+  if (!state) return;
+  applyClock(state.clock);
+  renderInventory(state.inventory);
+  renderWorkflows(state.workflows);
+  renderOnDuty(state.workflows);
+  if (state.incremental) {
+    const seen = new Set(feedItems.map((item) => item.id));
+    for (const item of state.feed || []) {
+      if (!seen.has(item.id)) feedItems.push(item);
+    }
+  } else {
+    feedItems = [...(state.feed || [])];
+  }
+  renderFeed(feedItems);
+  if (typeof state.lastEventId === "number") lastEventId = state.lastEventId;
+}
+
+function staffOptions(select) {
+  clear(select);
+  select.appendChild(el("option", { value: "" }, "Manual login"));
+  for (const s of staff) {
+    select.appendChild(el("option", { value: s.uid }, (s.nickname || s.name) + " · " + s.role + " · " + (s.department || "")));
+  }
+}
+
+function refreshStaffSelects() {
+  for (const phone of phones) {
+    const select = phone.el.querySelector("select");
+    const current = select.value;
+    staffOptions(select);
+    select.value = current;
+  }
+}
+
+function addPhone() {
+  if (phones.length >= 6) {
+    alert("The workbench supports up to 6 phones.");
+    return;
+  }
+  const slotId = String(nextSlot++);
+  const wrap = el("article", { className: "phone" });
+  const head = el("div", { className: "phone-head" });
+  head.appendChild(el("strong", null, "Slot " + slotId));
+  const select = el("select");
+  staffOptions(select);
+  head.appendChild(select);
+  const reload = el("button", { type: "button", className: "ghost" }, "Reload");
+  const remove = el("button", { type: "button", className: "danger" }, "Remove");
+  head.appendChild(reload);
+  head.appendChild(remove);
+  const iframe = el("iframe", { title: "Slot " + slotId, src: "/slot/" + slotId + "/" });
+  wrap.appendChild(head);
+  wrap.appendChild(iframe);
+  reload.addEventListener("click", () => {
+    iframe.src = "/slot/" + slotId + "/?r=" + Date.now();
+  });
+  remove.addEventListener("click", () => {
+    wrap.remove();
+    const idx = phones.findIndex((p) => p.slotId === slotId);
+    if (idx >= 0) phones.splice(idx, 1);
+    phoneCount.textContent = phones.length + " phones";
+  });
+  select.addEventListener("change", async () => {
+    if (!select.value) return;
+    const res = await fetch("/rig-api/quick-login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({ slotId, uid: select.value }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      alert(body.message || "Quick login failed");
+      return;
+    }
+    iframe.src = "/slot/" + slotId + "/?r=" + Date.now();
+  });
+  phoneGrid.appendChild(wrap);
+  phones.push({ slotId, el: wrap });
+  phoneCount.textContent = phones.length + " phones";
+}
+
+async function loadState() {
+  const url = lastEventId ? "/rig-api/state?afterId=" + encodeURIComponent(String(lastEventId)) : "/rig-api/state";
+  const res = await fetch(url, { credentials: "include" });
+  if (res.status === 401 || res.status === 403) {
+    workbench.classList.add("hidden");
+    gate.classList.remove("hidden");
+    return false;
+  }
+  if (!res.ok) throw new Error("state " + res.status);
+  const state = await res.json();
+  staff = state.staff || staff;
+  refreshStaffSelects();
+  applyState(state);
+  gate.classList.add("hidden");
+  workbench.classList.remove("hidden");
+  return true;
+}
+
+document.getElementById("login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  gateError.textContent = "";
+  const mobile = document.getElementById("login-mobile").value;
+  const password = document.getElementById("login-password").value;
+  const res = await fetch("/api/auth/login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ mobile, password }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    gateError.textContent = body.message || "Sign-in failed";
+    return;
+  }
+  try {
+    await loadState();
+  } catch (err) {
+    gateError.textContent = err instanceof Error ? err.message : "Could not load rig state";
+  }
+});
+
+document.getElementById("logout-btn").addEventListener("click", async () => {
+  await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+  workbench.classList.add("hidden");
+  gate.classList.remove("hidden");
+});
+
+document.getElementById("add-phone").addEventListener("click", () => addPhone());
+
+for (const btn of document.querySelectorAll("[data-advance]")) {
+  btn.addEventListener("click", async () => {
+    const minutes = Number(btn.getAttribute("data-advance"));
+    const res = await fetch("/rig-api/clock", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({ action: "advance", minutes }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      alert(body.message || "Clock advance failed");
+      return;
+    }
+    applyClock(body.clock || body);
+    await loadState();
+  });
+}
+
+document.getElementById("clock-reset").addEventListener("click", async () => {
+  const res = await fetch("/rig-api/clock", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ action: "reset" }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    alert(body.message || "Clock reset failed");
+    return;
+  }
+  applyClock(body.clock || body);
+  await loadState();
+});
+
+document.getElementById("clear-feed").addEventListener("click", async () => {
+  const res = await fetch("/rig-api/clear-feed", { method: "POST", credentials: "include" });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    alert(body.message || "Clear feed failed");
+    return;
+  }
+  lastEventId = 0;
+  feedItems = [];
+  await loadState();
+});
+
+document.getElementById("reset-ops").addEventListener("click", async () => {
+  if (!confirm("Reset operational test activity and the simulated clock?")) return;
+  const res = await fetch("/rig-api/reset-ops", { method: "POST", credentials: "include" });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    alert(body.message || "Reset failed");
+    return;
+  }
+  lastEventId = 0;
+  feedItems = [];
+  await loadState();
+  for (const phone of phones) {
+    phone.el.querySelector("iframe").src = "/slot/" + phone.slotId + "/?r=" + Date.now();
+  }
+});
+
+for (const tab of document.querySelectorAll(".tab")) {
+  tab.addEventListener("click", () => {
+    for (const t of document.querySelectorAll(".tab")) t.classList.remove("active");
+    for (const p of document.querySelectorAll(".tab-panel")) p.classList.remove("active");
+    tab.classList.add("active");
+    document.getElementById("tab-" + tab.dataset.tab).classList.add("active");
+  });
+}
+
+loadState().catch((err) => {
+  console.error("rig_state_failed", err);
+  gateError.textContent = "Could not load rig state.";
+});
+
+setInterval(() => {
+  if (workbench.classList.contains("hidden")) return;
+  loadState().catch((err) => console.error("rig_poll_failed", err));
+}, 1500);
+`;
