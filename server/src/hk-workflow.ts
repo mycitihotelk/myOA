@@ -79,8 +79,6 @@ function cleanDuty(raw: Partial<FloorDuty>, day: string): FloorDuty {
   };
 }
 
-
-/** MyCiti Night Shift Duties Checklist: 12 Daily + 1 Weekly operational tasks (real hotel JD, not demo data). */
 export interface NightChecklistStatus {
   status: "not_done" | "started" | "done";
   period: string;
@@ -105,7 +103,6 @@ export const NIGHT_CHECKLIST: Array<{ id: string; title: string; schedule: "Dail
   { id: "nw1", title: "Mop staircase (alternate)", schedule: "Weekly" },
 ];
 
-/** Night shift runs across midnight: before noon MYT the checklist still belongs to the previous night's date. */
 function nightShiftDate(kl: { date: string; hour: number }): string {
   return kl.hour < 12 ? addDays(kl.date, -1) : kl.date;
 }
@@ -133,8 +130,6 @@ function nightChecklistFor(doc: WorkflowDoc, kl: { date: string; hour: number })
   });
 }
 
-
-/** MyCiti Other / Public Area Duties (real operational duties). Assigned staff is kept only if set in MyOA; otherwise Unassigned. */
 export const DEFAULT_PUBLIC_DUTIES: Array<Partial<FloorDuty>> = [
   { id: "d1", name: "Corridor Carpet Vacuum Cleaning", area: "Floor 3 Corridor", schedule: "Daily", roleGroup: "Floor attendant", steps: ["Clear debris from the corridor", "Vacuum the full corridor length and edges", "Spot-check stains and skirting"] },
   { id: "d2", name: "Lobby Cleaning", area: "Main Lobby", schedule: "Daily", roleGroup: "Shift", steps: ["Clear trash and wipe tables", "Dust glass doors and counters", "Vacuum / mop floor (put out wet-floor sign)", "Straighten chairs and mats"] },
@@ -148,14 +143,12 @@ export const DEFAULT_PUBLIC_DUTIES: Array<Partial<FloorDuty>> = [
   { id: "d10", name: "Back-of-House Store Sweep", area: "Level 1 Service Corridor", schedule: "Weekly", roleGroup: "Shift", steps: ["Sweep floor", "Organise empty cartons"] },
 ];
 
-/** Adds any missing default public-area duty (keeps saved assignment/progress of existing ones). */
 function withDefaultDuties(duties: FloorDuty[], day: string): FloorDuty[] {
   const have = new Set(duties.map((d) => d.id));
   const missing = DEFAULT_PUBLIC_DUTIES.filter((d) => !have.has(String(d.id))).map((d) => cleanDuty({ ...d, assignedTo: "", assignedBy: "MyCiti HK duty list" }, day));
   return [...duties, ...missing];
 }
 
-/** Daily duties start fresh on a new day; Weekly duties reset on a new ISO week (M272). */
 function dutyForDay(d: FloorDuty, day: string): FloorDuty {
   if (d.day === day) return d;
   if (d.schedule === "Daily" || (d.schedule === "Weekly" && (!d.day || isoWeekKey(d.day) !== isoWeekKey(day)))) {
@@ -271,7 +264,8 @@ async function readInventory(db: SqlDatabase, key: string): Promise<Inventory> {
   try {
     const v = JSON.parse(row.value_json);
     return v && typeof v === "object" && !Array.isArray(v) ? (v as Inventory) : {};
-  } catch {
+  } catch (err) {
+    console.error("hk_inventory_json_invalid", key, err instanceof Error ? err.message : String(err));
     return {};
   }
 }
@@ -283,7 +277,6 @@ async function writeInventory(db: SqlDatabase, key: string, inv: Inventory, by: 
   );
 }
 
-/** sign -1 issues from Main HK Store, +1 returns to Main HK Store. */
 async function moveMainStore(db: SqlDatabase, items: Stock, sign: 1 | -1, by: string, nowIso: string): Promise<{ moved: Stock; unfilled: Stock }> {
   const linen = await readInventory(db, "linen_inventory");
   const amen = await readInventory(db, "amenities_inventory");
@@ -335,6 +328,24 @@ function assertHk(actor: SessionUser) {
 
 function assertFoOrHk(actor: SessionUser) {
   if (!isHkStaff(actor) && !canManageHousekeepingDispatch(actor) && actor.department !== "Front Office") throw new ApiError(403, "FORBIDDEN", "Not permitted.");
+}
+
+function assertSubmittedInventoryCounts(raw: unknown, label: string): void {
+  if (raw == null) {
+    console.error("end_shift_submit.counted_omitted", label);
+    return;
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ApiError(400, "INVALID_COUNT", label + " counts must be an object of item quantities.");
+  }
+  for (const [item, value] of Object.entries(raw as Record<string, unknown>)) {
+    let n = NaN;
+    if (typeof value === "number") n = value;
+    else if (typeof value === "string" && value.trim() !== "") n = Number(value);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new ApiError(400, "INVALID_COUNT", label + " count for " + item + " must be a finite number greater than or equal to 0.");
+    }
+  }
 }
 
 function storeAt(doc: WorkflowDoc, floor: number): number {
@@ -791,7 +802,6 @@ export async function syncTopUpDutiesForFloors(db: SqlDatabase, floors: number[]
   }
 }
 
-/** Assigns every queued, unassigned dispatch entry to the best available attendant. */
 export async function runDispatch(db: SqlDatabase, now = new Date(), scope: OpsTenantScope = defaultOpsScope()) {
   const assigned: Array<{ room: string; uid: string; name: string; reason: string; shortage: Stock }> = [];
   const { doc } = await loadDoc(db, scope);
@@ -949,7 +959,7 @@ async function scheduledCheckouts(db: SqlDatabase, serviceDate: string, scope: O
     [scope.tenantId],
   );
   const out: PrepRoom[] = [];
-  // Legacy PMS payloads carry no stay dates, so fall back to the stored guest snapshot.
+
   const legacy = rows.length > 0 && rows.every((r) => !r.check_out);
   const snap = new Map<string, { out: string; next: string }>();
   if (legacy) {
@@ -960,11 +970,16 @@ async function scheduledCheckouts(db: SqlDatabase, serviceDate: string, scope: O
         if (!s.roomNo || s.stayKind === "blocked_ooo") continue;
         snap.set(String(s.roomNo), { out: s.stayKind === "departed_today" ? "" : String(s.guest?.checkOut ?? ""), next: String(s.nextArrival?.checkOut ?? "") });
       }
-    } catch { /* ignore malformed snapshot */ }
+    } catch (err) {
+      console.error("hk_ezee_snapshot_parse_failed", err instanceof Error ? err.message : String(err));
+    }
   }
   for (const r of rows) {
     let next = "";
-    try { next = String((JSON.parse(r.details_json) as { nextArrival?: { checkOut?: string } }).nextArrival?.checkOut ?? ""); } catch { next = ""; }
+    try { next = String((JSON.parse(r.details_json) as { nextArrival?: { checkOut?: string } }).nextArrival?.checkOut ?? ""); } catch (err) {
+      console.error("hk_pms_details_parse_failed", r.room_number, err instanceof Error ? err.message : String(err));
+      next = "";
+    }
     const fb = snap.get(r.room_number);
     const out1 = fb ? fb.out : r.check_out;
     if (fb) next = fb.next;
@@ -1023,7 +1038,6 @@ export async function getWorkflow(db: SqlDatabase, actor: SessionUser, now = new
   };
 }
 
-/** Housekeeping duties may only be assigned to active, non-manager Housekeeping cleaning staff (or a role-group label such as "Night HK"). */
 async function assertDutyAssigneeIsHkCleaningStaff(db: SqlDatabase, assignedTo: string): Promise<UserRecord | null> {
   const target = assignedTo.trim();
   if (!target || /^(unassigned|night hk|hk attendant|shift|floor attendant)$/i.test(target)) return null;
@@ -1095,6 +1109,13 @@ export async function applyWorkflowAction(db: SqlDatabase, actor: SessionUser, i
   switch (input.action) {
     case "stayover_request": {
       assertFoOrHk(actor);
+      if (input.room != null && typeof input.room !== "string") throw new ApiError(400, "INVALID_ROOM", "room must be a string.");
+      if (!room) throw new ApiError(400, "INVALID_ROOM", "room is required.");
+      const existingRoom = await sqlFromScope(db, scope).queryOne<{ room_number: string }>(
+        "SELECT room_number FROM rooms WHERE room_number = ? AND tenant_id = ?",
+        [room, scope.tenantId],
+      );
+      if (!existingRoom) throw new ApiError(404, "ROOM_NOT_FOUND", "Room not found.");
       const code = normalizeStayoverCode(String(input.code ?? "MK"));
       if (!STAYOVER_CODES.has(code)) throw new ApiError(400, "INVALID_CODE", "Unknown stayover cleaning type.");
       await enqueueRooms(db, [{ room, kind: "stayover", code, need: cleanStock(input.need) }], now, scope);
@@ -1324,6 +1345,9 @@ export async function applyWorkflowAction(db: SqlDatabase, actor: SessionUser, i
     }
     case "end_shift_submit": {
       assertHk(actor);
+      assertSubmittedInventoryCounts(input.counted?.clean, "clean");
+      assertSubmittedInventoryCounts(input.counted?.dirty, "dirty");
+      assertSubmittedInventoryCounts(input.counted?.stained, "stained");
       const counted = {
         clean: cleanStock(input.counted?.clean),
         dirty: cleanStock(input.counted?.dirty, CORE_LINEN),
@@ -1491,7 +1515,6 @@ export async function applyWorkflowAction(db: SqlDatabase, actor: SessionUser, i
   return { result, workflow: await getWorkflow(db, actor, now, scope) };
 }
 
-/** Keeps manually assigned rooms in the dispatch queue so shortages and re-dispatch include them. */
 export async function trackManualAssignment(db: SqlDatabase, taskId: string, now = new Date(), scope: OpsTenantScope = defaultOpsScope()) {
   const t = await sqlFromScope(db, scope).queryOne<TaskRow>(
     "SELECT t.id, t.room_number, t.task_type, t.status, t.claimed_by, t.claimed_at, t.started_at, t.expected_finish_at, t.completed_at, t.updated_at, r.floor, r.room_type FROM housekeeping_tasks t JOIN rooms r ON r.room_number = t.room_number AND r.tenant_id = t.tenant_id WHERE t.id = ? AND t.tenant_id = ?",

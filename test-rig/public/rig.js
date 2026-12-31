@@ -10,10 +10,19 @@ let staff = [];
 let nextSlot = 1;
 const phones = [];
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
 function stockText(stock) {
   const entries = Object.entries(stock || {}).filter(([, n]) => Number(n) !== 0);
   if (!entries.length) return "—";
-  return entries.map(([k, v]) => k + " " + v).join(", ");
+  return entries.map(([k, v]) => escapeHtml(k) + " " + escapeHtml(v)).join(", ");
 }
 
 function renderInventory(snapshot) {
@@ -23,8 +32,8 @@ function renderInventory(snapshot) {
   }
   const stores = [snapshot.mainStore, ...(snapshot.floorStores || [])];
   inventoryView.innerHTML = stores.map((store) => {
-    const duties = (store.topUpDuties || []).map((d) => d.assignedTo + " · " + d.status).join("; ") || "none";
-    return "<h2>" + store.name + "</h2><table><tbody>" +
+    const duties = (store.topUpDuties || []).map((d) => escapeHtml(d.assignedTo) + " · " + escapeHtml(d.status)).join("; ") || "none";
+    return "<h2>" + escapeHtml(store.name) + "</h2><table><tbody>" +
       "<tr><th>Clean</th><td>" + stockText(store.clean) + "</td></tr>" +
       "<tr><th>Dirty</th><td>" + stockText(store.dirty) + "</td></tr>" +
       "<tr><th>Stained</th><td>" + stockText(store.stained) + "</td></tr>" +
@@ -38,13 +47,13 @@ function renderWorkflows(snapshot) {
     workflowView.innerHTML = "<p class='muted'>No workflow snapshot yet.</p>";
     return;
   }
-  const rooms = (snapshot.rooms || []).map((r) => "<tr><td>" + r.roomNumber + "</td><td>F" + r.floor + "</td><td>" + r.occupancy + "</td><td>" + r.cleanliness + "</td><td>" + r.inspection + "</td></tr>").join("");
-  const queue = (snapshot.cleaningQueue || []).map((q) => "<tr><td>" + q.room + "</td><td>" + q.kind + "</td><td>" + q.code + "</td></tr>").join("") || "<tr><td colspan='3'>Empty</td></tr>";
-  const clocks = (snapshot.clockIns || []).map((c) => "<tr><td>" + c.name + "</td><td>" + c.role + "</td><td>" + c.department + "</td><td>" + c.clockInTime + "</td></tr>").join("") || "<tr><td colspan='4'>Nobody clocked in</td></tr>";
-  const pci = (snapshot.pci || []).map((p) => "<tr><td>" + p.label + "</td><td>" + p.status + "</td></tr>").join("") || "<tr><td colspan='2'>None</td></tr>";
-  const maint = (snapshot.maintenance || []).map((p) => "<tr><td>" + p.label + "</td><td>" + p.status + "</td></tr>").join("") || "<tr><td colspan='2'>None</td></tr>";
-  const guest = (snapshot.guestRequests || []).map((p) => "<tr><td>" + p.label + "</td><td>" + p.status + "</td></tr>").join("") || "<tr><td colspan='2'>None</td></tr>";
-  const staffReq = (snapshot.staffRequests || []).map((p) => "<tr><td>" + p.label + "</td><td>" + p.status + "</td></tr>").join("") || "<tr><td colspan='2'>None</td></tr>";
+  const rooms = (snapshot.rooms || []).map((r) => "<tr><td>" + escapeHtml(r.roomNumber) + "</td><td>F" + escapeHtml(r.floor) + "</td><td>" + escapeHtml(r.occupancy) + "</td><td>" + escapeHtml(r.cleanliness) + "</td><td>" + escapeHtml(r.inspection) + "</td></tr>").join("");
+  const queue = (snapshot.cleaningQueue || []).map((q) => "<tr><td>" + escapeHtml(q.room) + "</td><td>" + escapeHtml(q.kind) + "</td><td>" + escapeHtml(q.code) + "</td></tr>").join("") || "<tr><td colspan='3'>Empty</td></tr>";
+  const clocks = (snapshot.clockIns || []).map((c) => "<tr><td>" + escapeHtml(c.name) + "</td><td>" + escapeHtml(c.role) + "</td><td>" + escapeHtml(c.department) + "</td><td>" + escapeHtml(c.clockInTime) + "</td></tr>").join("") || "<tr><td colspan='4'>Nobody clocked in</td></tr>";
+  const pci = (snapshot.pci || []).map((p) => "<tr><td>" + escapeHtml(p.label) + "</td><td>" + escapeHtml(p.status) + "</td></tr>").join("") || "<tr><td colspan='2'>None</td></tr>";
+  const maint = (snapshot.maintenance || []).map((p) => "<tr><td>" + escapeHtml(p.label) + "</td><td>" + escapeHtml(p.status) + "</td></tr>").join("") || "<tr><td colspan='2'>None</td></tr>";
+  const guest = (snapshot.guestRequests || []).map((p) => "<tr><td>" + escapeHtml(p.label) + "</td><td>" + escapeHtml(p.status) + "</td></tr>").join("") || "<tr><td colspan='2'>None</td></tr>";
+  const staffReq = (snapshot.staffRequests || []).map((p) => "<tr><td>" + escapeHtml(p.label) + "</td><td>" + escapeHtml(p.status) + "</td></tr>").join("") || "<tr><td colspan='2'>None</td></tr>";
   workflowView.innerHTML =
     "<h2>On Duty</h2><table><thead><tr><th>Name</th><th>Role</th><th>Department</th><th>In</th></tr></thead><tbody>" + clocks + "</tbody></table>" +
     "<h2>Rooms</h2><table><thead><tr><th>Room</th><th>Floor</th><th>Occupancy</th><th>Clean</th><th>Inspect</th></tr></thead><tbody>" + rooms + "</tbody></table>" +
@@ -62,10 +71,10 @@ function renderFeed(items) {
     return;
   }
   feedList.innerHTML = rows.map((item) => {
-    const events = (item.events || []).map((e) => e.topic).join(", ") || "none";
-    const changes = (item.changes || []).map((c) => "<li>" + c + "</li>").join("");
-    return "<li><div class='meta'>" + item.at + (item.slotId ? " · slot " + item.slotId : "") + " · HTTP " + item.status + "</div>" +
-      "<div class='summary'>" + item.actorName + " · " + (item.actorRole || "unknown") + " · " + item.method + " " + item.endpoint + "</div>" +
+    const events = (item.events || []).map((e) => escapeHtml(e.topic)).join(", ") || "none";
+    const changes = (item.changes || []).map((c) => "<li>" + escapeHtml(c) + "</li>").join("");
+    return "<li><div class='meta'>" + escapeHtml(item.at) + (item.slotId ? " · slot " + escapeHtml(item.slotId) : "") + " · HTTP " + escapeHtml(item.status) + "</div>" +
+      "<div class='summary'>" + escapeHtml(item.actorName) + " · " + escapeHtml(item.actorRole || "unknown") + " · " + escapeHtml(item.method) + " " + escapeHtml(item.endpoint) + "</div>" +
       "<div>Events: " + events + "</div><ul>" + changes + "</ul></li>";
   }).join("");
 }
@@ -78,7 +87,7 @@ function applyState(state) {
 }
 
 function staffOptions() {
-  return "<option value=''>Manual login</option>" + staff.map((s) => "<option value='" + s.uid + "'>" + s.label + " · " + s.name + "</option>").join("");
+  return "<option value=''>Manual login</option>" + staff.map((s) => "<option value='" + escapeHtml(s.uid) + "'>" + escapeHtml(s.label) + " · " + escapeHtml(s.name) + "</option>").join("");
 }
 
 function refreshStaffSelects() {
@@ -95,11 +104,11 @@ function addPhone(presetUid) {
   const wrap = document.createElement("article");
   wrap.className = "phone";
   wrap.innerHTML =
-    "<div class='phone-head'><strong>Slot " + slotId + "</strong>" +
+    "<div class='phone-head'><strong>Slot " + escapeHtml(slotId) + "</strong>" +
     "<select></select>" +
     "<button type='button' class='ghost reload'>Reload</button>" +
     "<button type='button' class='danger remove'>Remove</button></div>" +
-    "<iframe title='Slot " + slotId + "' src='/slot/" + slotId + "/'></iframe>";
+    "<iframe title='Slot " + escapeHtml(slotId) + "' src='/slot/" + escapeHtml(slotId) + "/'></iframe>";
   const select = wrap.querySelector("select");
   select.innerHTML = staffOptions();
   const iframe = wrap.querySelector("iframe");

@@ -19,6 +19,20 @@ interface GuestRequestRow {
   updated_at: string;
 }
 
+function requireBoundedText(value: unknown, field: string, maxLen: number, code: string): string {
+  if (typeof value !== "string") {
+    throw new ApiError(400, code, field + " must be a string.");
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new ApiError(400, code, field + " is required.");
+  }
+  if (trimmed.length > maxLen) {
+    throw new ApiError(400, code, field + " must be at most " + maxLen + " characters.");
+  }
+  return trimmed;
+}
+
 function toView(row: GuestRequestRow) {
   return {
     id: row.id,
@@ -57,13 +71,15 @@ export async function createGuestRequest(
   if (!canViewGuestRequests(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Guest Requests are limited to Front Office staff, Managers, HODs, HM, Admin, and Superuser.");
   }
-  const roomNumber = String(input.roomNumber ?? input.room ?? "").trim();
-  const category = String(input.category ?? "").trim();
-  const details = String(input.details ?? "").trim();
-  const priority = String(input.priority ?? "normal").trim() || "normal";
-  if (!roomNumber) throw new ApiError(400, "INVALID_ROOM", "roomNumber is required.");
-  if (!category) throw new ApiError(400, "INVALID_CATEGORY", "category is required.");
-  if (!details) throw new ApiError(400, "INVALID_DETAILS", "details is required.");
+  const roomNumber = requireBoundedText(input.roomNumber ?? input.room, "roomNumber", 200, "INVALID_ROOM");
+  const category = requireBoundedText(input.category, "category", 200, "INVALID_CATEGORY");
+  const details = requireBoundedText(input.details, "details", 4000, "INVALID_DETAILS");
+  const priority = typeof input.priority === "string" || input.priority == null
+    ? String(input.priority ?? "normal").trim() || "normal"
+    : "";
+  if (input.priority != null && typeof input.priority !== "string") {
+    throw new ApiError(400, "INVALID_PRIORITY", "priority must be low, normal, or urgent.");
+  }
   if (!["low", "normal", "urgent"].includes(priority)) throw new ApiError(400, "INVALID_PRIORITY", "priority must be low, normal, or urgent.");
   const sql = sqlFromScope(db, scope);
   const room = await sql.queryOne<{ room_number: string }>("SELECT room_number FROM rooms WHERE room_number = ? AND tenant_id = ?", [roomNumber, scope.tenantId]);

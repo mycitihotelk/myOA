@@ -92,13 +92,36 @@ export function canViewOnDuty(actor: SessionUser): boolean {
   return hasRole(actor, "hod") || hasRole(actor, "hm") || hasRole(actor, "admin") || hasRole(actor, "superuser");
 }
 
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const MIN_TIMESTAMP_YEAR = 2000;
+const MAX_TIMESTAMP_YEAR = 2100;
+
 function parseIsoTimestamp(raw: string | null, fallback: Date, label: string): Date {
   if (raw == null || raw.trim() === "") return fallback;
-  const ms = Date.parse(raw);
+  const trimmed = raw.trim();
+  const match = ISO_TIMESTAMP_RE.exec(trimmed);
+  if (!match) {
+    throw new ApiError(400, "INVALID_TIMESTAMP", label + " must be a valid ISO timestamp.");
+  }
+  const year = Number(match[1]);
+  if (year < MIN_TIMESTAMP_YEAR || year > MAX_TIMESTAMP_YEAR) {
+    throw new ApiError(400, "INVALID_TIMESTAMP", label + " must be a valid ISO timestamp.");
+  }
+  const ms = Date.parse(trimmed);
   if (!Number.isFinite(ms)) {
     throw new ApiError(400, "INVALID_TIMESTAMP", label + " must be a valid ISO timestamp.");
   }
-  return new Date(ms);
+  const parsed = new Date(ms);
+  if (!Number.isFinite(parsed.getTime())) {
+    throw new ApiError(400, "INVALID_TIMESTAMP", label + " must be a valid ISO timestamp.");
+  }
+  try {
+    klParts(parsed);
+  } catch (err) {
+    console.error("on_duty.timestamp_kl_parts_failed", label, err instanceof Error ? err.message : String(err));
+    throw new ApiError(400, "INVALID_TIMESTAMP", label + " must be a valid ISO timestamp.");
+  }
+  return parsed;
 }
 
 function formatWindow(start: string, end: string): string {

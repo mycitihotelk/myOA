@@ -8,10 +8,16 @@ export function slotCookieName(slotId: string): string {
   return "myoa_session_" + slotId;
 }
 
-export function parseSlotPath(pathname: string): { slotId: string; rest: string } | null {
+export function parseSlotPath(pathname: string): { slotId: string; rest: string } | { malformed: true } | null {
   const match = pathname.match(/^\/slot\/([^/]+)(\/.*)?$/);
   if (!match) return null;
-  const slotId = decodeURIComponent(match[1] || "");
+  let slotId = "";
+  try {
+    slotId = decodeURIComponent(match[1] || "");
+  } catch (err) {
+    console.error("test_rig.slot_decode_failed", match[1] || "", err instanceof Error ? err.message : String(err));
+    return { malformed: true };
+  }
   if (!isValidSlotId(slotId)) return null;
   const rest = match[2] && match[2].length > 0 ? match[2] : "/";
   return { slotId, rest };
