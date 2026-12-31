@@ -1,13 +1,13 @@
-// MyOA independent regression: only synthetic in-memory SQLite; deterministic clock.
 import fs from 'node:fs';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
-const root=path.resolve(process.argv[2]||'.');
+const root=path.resolve(process.argv[2]||path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..'));
 const out=process.argv[3]||'independent-api-results.json';
-const mod=async n=>import(pathToFileURL(path.join(root,'myoa/server/src',n+'.ts')).href);
+const mod=async n=>import(pathToFileURL(path.join(root,'server/src',n+'.ts')).href);
 const {openMigratedSqlite}=await mod('local-server');
-const {handleRequest}=await mod('router');
+const {createOpsApp}=await mod('app');
+const {createSqlAdapterFromSqlDatabase}=await mod('framework/db');
 const {createSession,hashPassword}=await mod('auth');
 const {HOTEL_LAT,HOTEL_LNG}=await mod('attendance-clock');
 const {sha256Hex,wrapD1}=await mod('db');
@@ -38,10 +38,11 @@ async function fixture(){
  await db.run("INSERT INTO maintenance_tickets(id,room_number,title,reported_by,blocks_room,created_at,updated_at) VALUES('ticket','101','synthetic','mt',1,?,?)",[stamp,stamp]);
  await db.run("INSERT INTO lost_and_found(id,room_number,item_description,found_by,found_at,claimant_name,claimant_id_full,created_at,updated_at) VALUES('lf','101','synthetic','hk',?,'Synthetic Claimant','TEST-ID-1234',?,?)",[stamp,stamp,stamp]);
  await db.run("INSERT INTO clock_failures(id,uid,action,attempted_at,lat,lng,reason_code,reason_message) VALUES('fail','fo','in',?,1,2,'TEST','synthetic')",[stamp]);
- const req=async(who,method,url,body,at=now,extra={})=>{
+  const req=async(who,method,url,body,at=now,extra={})=>{
   const headers={...extra}; if(who) headers.authorization='Bearer '+tokens[who];
   if(body!==undefined)headers['content-type']='application/json';
-  const r=await handleRequest(db,new Request('http://audit.invalid'+url,{method,headers,body:body===undefined?undefined:JSON.stringify(body)}),{cronSecret:'synthetic-cron',ezeeSyncToken:'synthetic-ezee'},at);
+  const app=createOpsApp({sql:createSqlAdapterFromSqlDatabase(db),db,now:at,routerEnv:{cronSecret:'synthetic-cron',ezeeSyncToken:'synthetic-ezee'}});
+  const r=await app.request('http://audit.invalid'+url,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
   const raw=await r.text(); let data;try{data=JSON.parse(raw)}catch{data=raw}return {status:r.status,data,headers:Object.fromEntries(r.headers)};
  };
  const post=(who,url,body,at=now,extra={})=>req(who,'POST',url,body,at,extra);
@@ -189,8 +190,6 @@ await t('Backup','Bad row with valid checksum rejected (400) and rolled back',tr
 await t('Audit','Sequential audit chain verifies',true,async f=>{for(let i=0;i<2;i++)await appendAuditLog(f.db,{actorId:'hk',actorRole:'staff',action:'test',entityType:'test',entityId:String(i),at:stamp});return (await verifyAuditChain(f.db)).ok});
 await t('Audit','Concurrent audit appends preserve chain',true,async f=>{await Promise.all([1,2,3].map(i=>appendAuditLog(f.db,{actorId:'hk',actorRole:'staff',action:'test',entityType:'test',entityId:String(i),at:stamp})));return (await verifyAuditChain(f.db)).ok});
 await t('Infrastructure','D1 adapter transaction rolls back SQL write on callback error',0,async f=>{
- // Minimal D1-shaped proxy backed by the real isolated SQLite database. This tests
- // the adapter contract, not Cloudflare's deployed D1 service.
  const fake={prepare(sql){return {bind(...args){return {async run(){let r=f.sqlite.prepare(sql).run(...args);return {meta:{changes:Number(r.changes)}}},async first(){return f.sqlite.prepare(sql).get(...args)??null},async all(){return {results:f.sqlite.prepare(sql).all(...args)}}}}}},async exec(q){f.sqlite.exec(q)},async batch(st){f.sqlite.exec('BEGIN');try{for(const s of st)await s.run();f.sqlite.exec('COMMIT')}catch(e){f.sqlite.exec('ROLLBACK');throw e}}};
   const d=wrapD1(fake);try{await d.batch([{sql:"UPDATE rooms SET version=99 WHERE room_number='101'"},{sql:"UPDATE no_such_table SET x=1"}])}catch{}
  return (await f.db.first("SELECT COUNT(*) AS n FROM rooms WHERE version=99")).n;
