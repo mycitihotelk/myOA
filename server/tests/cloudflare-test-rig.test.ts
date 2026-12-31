@@ -1,0 +1,312 @@
+import assert from "node:assert/strict";
+import { createUserProfile } from "../src/auth.ts";
+import { klParts } from "../src/db.ts";
+import { openMigratedSqlite } from "../src/local-server.ts";
+import worker from "../src/index.ts";
+import type { MyoaEnv } from "../src/types.ts";
+
+const NOW = new Date();
+const results: Array<{ name: string; pass: boolean; error?: string }> = [];
+
+async function runTest(name: string, fn: () => Promise<void>): Promise<void> {
+  try {
+    await fn();
+    results.push({ name, pass: true });
+    console.log("  [PASS] " + name);
+  } catch (err) {
+    results.push({ name, pass: false, error: err instanceof Error ? err.message : String(err) });
+    console.error("  [FAIL] " + name + ": " + (err instanceof Error ? err.stack : err));
+  }
+}
+
+function sqliteD1(sqlite: { prepare: (sql: string) => { all: (...params: never[]) => unknown[]; get: (...params: never[]) => unknown; run: (...params: never[]) => { changes: number } }; exec: (sql: string) => void }): D1Database {
+  const makeStmt = (sql: string, params: unknown[] = []) => {
+    const bound = {
+      bind: (...next: unknown[]) => makeStmt(sql, next),
+      all: async () => {
+        const stmt = sqlite.prepare(sql);
+        const rows = stmt.all(...(params as never[])).map((row) => ({ ...(row as Record<string, unknown>) }));
+        return { success: true, results: rows, meta: { changes: 0 } };
+      },
+      first: async () => {
+        const stmt = sqlite.prepare(sql);
+        const row = stmt.get(...(params as never[]));
+        return row ? { ...(row as Record<string, unknown>) } : null;
+      },
+      run: async () => {
+        const stmt = sqlite.prepare(sql);
+        const res = stmt.run(...(params as never[]));
+        return { success: true, results: [], meta: { changes: Number(res.changes ?? 0) } };
+      },
+    };
+    return bound;
+  };
+  return {
+    prepare: (sql: string) => makeStmt(sql),
+    exec: async (sql: string) => {
+      sqlite.exec(sql);
+      return { count: 0, duration: 0 };
+    },
+    batch: async (statements: Array<{ all: () => Promise<unknown>; run: () => Promise<unknown> }>) => {
+      const out = [];
+      sqlite.exec("BEGIN");
+      try {
+        for (const stmt of statements) {
+          out.push(await stmt.run());
+        }
+        sqlite.exec("COMMIT");
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+      return out;
+    },
+  } as unknown as D1Database;
+}
+
+async function fixture(enabled: boolean) {
+  const opened = openMigratedSqlite(":memory:");
+  const boot = {
+    uid: "u-boot",
+    role: "superuser" as const,
+    department: "" as const,
+    name: "Boot",
+    mobile: null,
+    email: null,
+    staffCode: null,
+    extraViewDepts: [],
+    canActAsHm: false,
+    canClaimOt: false,
+    active: true,
+    mustChangePassword: false,
+    anywhere: true,
+  };
+  const mk = (uid: string, role: "superuser" | "admin" | "hm" | "staff", department: "" | "Housekeeping" | "Management", extra: { mobile: string; name: string; nickname?: string }) =>
+    createUserProfile(
+      opened.db,
+      boot,
+      { uid, staffCode: uid, name: extra.name, mobile: extra.mobile, password: "Password!123", role, department, nickname: extra.nickname },
+      NOW,
+    );
+  await mk("rig-su", "superuser", "", { mobile: "+60129991001", name: "Super User" });
+  await mk("rig-hm", "hm", "Management", { mobile: "+60129991002", name: "Hotel Manager" });
+  await mk("rig-admin", "admin", "Management", { mobile: "+60129991003", name: "Admin User" });
+  await mk("rig-hk", "staff", "Housekeeping", { mobile: "+60129991004", name: "HK Staff", nickname: "<script>alert(1)</script>" });
+  await mk("rig-hk2", "staff", "Housekeeping", { mobile: "+60129991005", name: "HK Staff Two", nickname: "Mei" });
+  const env: MyoaEnv = {
+    DB: sqliteD1(opened.sqlite),
+    TEST_RIG_ENABLED: enabled ? "true" : undefined,
+  };
+  const call = (path: string, init: RequestInit = {}) => worker.fetch(new Request("https://myoa-test.local" + path, init), env);
+  const login = async (mobile: string) => {
+    const res = await call("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mobile, password: "Password!123" }),
+    });
+    const body = await res.json() as { token?: string };
+    const cookie = res.headers.get("set-cookie") || "";
+    return { res, token: body.token || "", cookie };
+  };
+  return { ...opened, env, call, login };
+}
+
+function cookieHeaderFromSetCookie(setCookie: string): string {
+  return setCookie.split(";")[0] || "";
+}
+
+await runTest("production mode hides rig routes and keeps a real clock", async () => {
+  const f = await fixture(false);
+  for (const path of ["/rig", "/rig-api/state", "/rig-api/clock", "/slot/1/api/auth/me"]) {
+    const res = await f.call(path);
+    assert.equal(res.status, 404, path);
+  }
+  const health = await f.call("/api/health");
+  assert.equal(health.status, 200);
+  const body = await health.json() as { timestamp: string };
+  const delta = Math.abs(Date.parse(body.timestamp) - Date.now());
+  assert.ok(delta < 5000, "health timestamp drifted by " + delta);
+});
+
+await runTest("unauthenticated and non-manager rig writes are rejected", async () => {
+  const f = await fixture(true);
+  const clock = await f.call("/rig-api/clock", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action: "advance", minutes: 30 }),
+  });
+  assert.equal(clock.status, 401);
+  const quick = await f.call("/rig-api/quick-login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ slotId: "1", uid: "rig-hk" }),
+  });
+  assert.equal(quick.status, 401);
+  const staff = await f.login("+60129991004");
+  const denied = await f.call("/rig-api/clock", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + staff.token },
+    body: JSON.stringify({ action: "advance", minutes: 30 }),
+  });
+  assert.equal(denied.status, 403);
+});
+
+await runTest("manager clock advance shifts app time, ticks scheduler, and reset returns to live", async () => {
+  const f = await fixture(true);
+  const hm = await f.login("+60129991002");
+  const auth = { authorization: "Bearer " + hm.token, "content-type": "application/json" };
+  const beforeDuty = await f.call("/api/on-duty", { headers: { authorization: "Bearer " + hm.token } });
+  assert.equal(beforeDuty.status, 200);
+  const beforeBody = await beforeDuty.json() as { at: string; atMytDate: string };
+  const startDate = beforeBody.atMytDate;
+
+  const today = klParts(new Date()).date;
+  const stamp = new Date().toISOString();
+  await f.db.run(
+    `INSERT INTO attendance_daily_ledger
+      (id, tenant_id, uid, work_date, day_type, shift_code, shift_start, shift_end, break_minutes, clock_in_at, clock_in_time, clock_in_flags, clock_out_flags, created_at, updated_at)
+     VALUES (?, 'myciti', 'rig-hk', ?, 'W', 'HK-AM', '09:00', '17:00', 60, ?, '09:05', '[]', '[]', ?, ?)`,
+    ["ledger-rig-hk", today, stamp, stamp, stamp],
+  );
+
+  let lastClock: { simulatedNowIso: string; offsetMinutes: number } | null = null;
+  for (let i = 0; i < 48; i += 1) {
+    const adv = await f.call("/rig-api/clock", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ action: "advance", minutes: 30 }),
+    });
+    assert.equal(adv.status, 200, "advance " + i);
+    const payload = await adv.json() as { clock: { simulatedNowIso: string; offsetMinutes: number }; scheduler?: { autoClose?: { closedPunches?: number } } };
+    lastClock = payload.clock;
+  }
+  assert.ok(lastClock);
+  assert.equal(lastClock.offsetMinutes, 1440);
+
+  const afterDuty = await f.call("/api/on-duty", { headers: { authorization: "Bearer " + hm.token } });
+  assert.equal(afterDuty.status, 200);
+  const afterBody = await afterDuty.json() as { at: string; atMytDate: string };
+  assert.notEqual(afterBody.atMytDate, startDate);
+  const health = await f.call("/api/health");
+  const healthBody = await health.json() as { timestamp: string };
+  assert.equal(healthBody.timestamp.slice(0, 16), lastClock.simulatedNowIso.slice(0, 16));
+
+  const todayAtt = await f.call("/api/attendance/today", { headers: { authorization: "Bearer " + (await f.login("+60129991004")).token } });
+  assert.equal(todayAtt.status, 200);
+  const attBody = await todayAtt.json() as { workDate: string };
+  assert.equal(attBody.workDate, afterBody.atMytDate);
+
+  const closed = await f.db.first<{ clock_out_at: string | null; auto_closed: number }>(
+    "SELECT clock_out_at, auto_closed FROM attendance_daily_ledger WHERE id = ?",
+    ["ledger-rig-hk"],
+  );
+  assert.ok(closed);
+  assert.ok(closed.clock_out_at, "expected midnight auto clock-out after advancing past the next day");
+  assert.equal(closed.auto_closed, 1);
+
+  const bad = await f.call("/rig-api/clock", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ action: "advance", minutes: 10081 }),
+  });
+  assert.equal(bad.status, 400);
+
+  const reset = await f.call("/rig-api/clock", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ action: "reset" }),
+  });
+  assert.equal(reset.status, 200);
+  const resetBody = await reset.json() as { clock: { offsetMinutes: number } };
+  assert.equal(resetBody.clock.offsetMinutes, 0);
+});
+
+await runTest("slot cookies stay isolated and invalid slot paths return 400", async () => {
+  const f = await fixture(true);
+  const hm = await f.login("+60129991002");
+  const auth = { authorization: "Bearer " + hm.token, "content-type": "application/json" };
+  const login1 = await f.call("/rig-api/quick-login", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ slotId: "1", uid: "rig-hk" }),
+  });
+  assert.equal(login1.status, 200);
+  const cookie1 = cookieHeaderFromSetCookie(login1.headers.get("set-cookie") || "");
+  assert.match(cookie1, /^myoa_session_1=/);
+  const login2 = await f.call("/rig-api/quick-login", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ slotId: "2", uid: "rig-hk2" }),
+  });
+  assert.equal(login2.status, 200);
+  const cookie2 = cookieHeaderFromSetCookie(login2.headers.get("set-cookie") || "");
+  assert.match(cookie2, /^myoa_session_2=/);
+
+  const me1 = await f.call("/slot/1/api/auth/me", { headers: { cookie: cookie1 + "; " + cookie2 } });
+  assert.equal(me1.status, 200);
+  const me1Body = await me1.json() as { user: { uid: string } };
+  assert.equal(me1Body.user.uid, "rig-hk");
+
+  const me2 = await f.call("/slot/2/api/auth/me", { headers: { cookie: cookie1 + "; " + cookie2 } });
+  assert.equal(me2.status, 200);
+  const me2Body = await me2.json() as { user: { uid: string } };
+  assert.equal(me2Body.user.uid, "rig-hk2");
+
+  const bleed = await f.call("/slot/2/api/auth/me", { headers: { cookie: cookie1 } });
+  assert.equal(bleed.status, 401);
+
+  const invalid = await f.call("/slot/bad id/api/auth/me");
+  assert.equal(invalid.status, 400);
+  const malformed = await f.call("/slot/%/api/auth/me");
+  assert.equal(malformed.status, 400);
+});
+
+await runTest("slot and root API mutations appear in the action feed and XSS stays escaped in the UI source", async () => {
+  const f = await fixture(true);
+  const hm = await f.login("+60129991002");
+  const auth = { authorization: "Bearer " + hm.token, "content-type": "application/json" };
+  const slotLogin = await f.call("/rig-api/quick-login", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ slotId: "1", uid: "rig-hk" }),
+  });
+  const slotCookie = cookieHeaderFromSetCookie(slotLogin.headers.get("set-cookie") || "");
+  const slotPunch = await f.call("/slot/1/api/attendance/clock", {
+    method: "POST",
+    headers: { cookie: slotCookie, "content-type": "application/json" },
+    body: JSON.stringify({ action: "in", geo: { indoorFallback: true } }),
+  });
+  assert.ok(slotPunch.status === 200 || slotPunch.status === 400 || slotPunch.status === 403 || slotPunch.status === 409);
+
+  const rootLogin = await f.login("+60129991005");
+  const rootPunch = await f.call("/api/attendance/clock", {
+    method: "POST",
+    headers: { authorization: "Bearer " + rootLogin.token, "content-type": "application/json" },
+    body: JSON.stringify({ action: "in", geo: { indoorFallback: true } }),
+  });
+  assert.ok(rootPunch.status >= 200);
+
+  const state = await f.call("/rig-api/state", { headers: { authorization: "Bearer " + hm.token } });
+  assert.equal(state.status, 200);
+  const body = await state.json() as { feed: Array<{ path: string; slotId: string | null; actorNickname: string; changes: string[] }> };
+  const slotEvent = body.feed.find((item) => item.path === "/api/attendance/clock" && item.slotId === "1");
+  const rootEvent = body.feed.find((item) => item.path === "/api/attendance/clock" && item.slotId === null);
+  assert.ok(slotEvent, "slot mutation missing from feed");
+  assert.ok(rootEvent, "root mutation missing from feed");
+  assert.ok(Array.isArray(slotEvent.changes));
+  assert.ok(slotEvent.actorNickname.includes("<script>alert(1)</script>"));
+
+  const js = await f.call("/rig/rig.js");
+  assert.equal(js.status, 200);
+  const source = await js.text();
+  assert.equal(source.includes("innerHTML"), false);
+  assert.match(source, /textContent/);
+  const html = await f.call("/rig");
+  assert.equal(html.status, 200);
+  const htmlText = await html.text();
+  assert.equal(htmlText.includes("<script>alert(1)</script>"), false);
+});
+
+const failed = results.filter((r) => !r.pass);
+console.log("TOTAL " + results.length + " PASS " + (results.length - failed.length) + " FAIL " + failed.length);
+if (failed.length) process.exit(1);
