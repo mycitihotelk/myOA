@@ -752,6 +752,13 @@ function otTypeShortLabel(t?: OtType): string {
   return OT_TYPES.find((x) => x.id === (t || "after"))?.short || "Standard";
 }
 
+function otTypeUiLabel(t?: OtType): string {
+  const id = t || "after";
+  if (id === "advance") return tx("Planned");
+  if (id === "emergency") return tx("Emergency");
+  return tx("Standard");
+}
+
 export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P & { viewMode?: "personal" | "manager" }) {
   useTick(30000);
   const todayKl = isLiveServerMode() ? klDateOffset(0) : "2026-12-20";
@@ -889,7 +896,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
       return;
     }
     if (appType === "emergency" && !appReplaces) {
-      onToast("Emergency / Replacement Cover OT requires selecting the colleague you are replacing.");
+      onToast("Emergency OT requires selecting the colleague you are replacing.");
       return;
     }
     if (appHours < 0.5 || appHours > 12) {
@@ -1512,7 +1519,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
     return (
       <div className="row-start" style={{ flexWrap: "wrap", gap: 4, marginTop: 4 }}>
         <span className="pill p-grey">{tx(o.dept)}</span>
-        <span className="pill p-blue">{otTypeShortLabel(o.otType)}</span>
+        <span className="pill p-blue">{otTypeUiLabel(o.otType)}</span>
         {o.start && o.end && o.end < o.start && <span className="pill p-purple">{tx("Overnight")}</span>}
         <span className={"pill " + (o.dayType === "P" ? "p-purple" : o.dayType === "R" ? "p-amber" : "p-grey")}>
           {tx(publicHolidayDayLabel(dRate.label, dRate.badge))} · {o.rateMultiplier ? o.rateMultiplier.toFixed(1) + "x" : dRate.badge}
@@ -1571,7 +1578,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
                   <label className="small" htmlFor="ot-type" style={{ fontWeight: 700 }}>{tx("OT Type")}</label>
                   <select id="ot-type" className="sel" value={appType} onChange={(e) => setAppType(e.target.value as OtType)}>
                     {OT_TYPES.map((t) => (
-                      <option key={t.id} value={t.id}>{tx(t.label)}</option>
+                      <option key={t.id} value={t.id}>{otTypeUiLabel(t.id)}</option>
                     ))}
                   </select>
                 </div>
@@ -1612,7 +1619,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
             <div className="box soft" style={{ marginTop: 10, marginBottom: 8 }}>
               <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
                 <span className="small">
-                  <strong>{tx("Claimed Duration:")}</strong> <span data-testid="ot-duration">{appHours > 0 ? appDuration : tx("Invalid")}</span> · <strong>{tx("Rate:")}</strong> {tx(publicHolidayDayLabel(appRate.label, appRate.badge))} ({appRate.badge})
+                  <strong>{tx("Claimed Duration:")}</strong> <span data-testid="ot-duration">{appHours > 0 ? appDuration : tx("Invalid")}</span>
                 </span>
                 <span className="pill p-blue">
                   {isHm ? tx("HM Approved Immediately") : isHod || staff.role === "hr" || isAdminLikeRole(staff.role) ? tx("Routes to Hotel Manager") : tx("Routes: HOD → HM")}
@@ -1639,7 +1646,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
               disabled={isIneligible || appDateLocked || !appReason.trim() || appHours <= 0}
               onClick={submitStaffOt}
             >
-              {tx("Submit Overtime Request (")}{appHours > 0 ? appDuration + " · " + appRate.badge : tx("Check times")})
+              {tx("Submit Overtime Request (")}{appHours > 0 ? appDuration : tx("Check times")})
             </button>
           </div>
 
@@ -1863,17 +1870,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
                   <label className="small" style={{ fontWeight: 700 }}>{tx("OT Type")}</label>
                   <select className="sel" value={mgrOtType} onChange={(e) => setMgrOtType(e.target.value as OtType)}>
                     {OT_TYPES.map((t) => (
-                      <option key={t.id} value={t.id}>{tx(t.label)}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="small" style={{ fontWeight: 700 }}>{tx("Day Type & Rate")}</label>
-                  <select className="sel" value={mgrDayType} onChange={(e) => setMgrDayType(e.target.value as OtDayCode)}>
-                    {(["W", "R", "O", "P"] as OtDayCode[]).map((code) => (
-                      <option key={code} value={code}>
-                        {tx(publicHolidayDayLabel(OT_DAY_RATES[code].label, OT_DAY_RATES[code].badge))} ({OT_DAY_RATES[code].badge})
-                      </option>
+                      <option key={t.id} value={t.id}>{otTypeUiLabel(t.id)}</option>
                     ))}
                   </select>
                 </div>
