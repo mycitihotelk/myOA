@@ -307,7 +307,7 @@ await runTest("slot and root API mutations appear in the action feed and XSS sta
   assert.equal(htmlText.includes("<script>alert(1)</script>"), false);
 });
 
-await runTest("rig workbench keeps two active phones, thumbnail switching, XSS escaping, and MYT feed times", async () => {
+await runTest("rig workbench keeps three active phones, thumbnail switching, XSS escaping, and MYT feed times", async () => {
   const f = await fixture(true);
   const html = await f.call("/rig");
   assert.equal(html.status, 200);
@@ -315,12 +315,20 @@ await runTest("rig workbench keeps two active phones, thumbnail switching, XSS e
   assert.match(htmlText, /id="phone-thumbs"/);
   assert.match(htmlText, /phone-parked/);
   assert.match(htmlText, /min-width: 0; flex: 1; max-width: 100%; text-overflow: ellipsis/);
+  assert.match(htmlText, /calc\(\(100% - 24px\) \/ 3\)/);
+  assert.match(htmlText, /data-stage="2"/);
+  const addPhoneIdx = htmlText.indexOf('id="add-phone"');
+  const addStaffIdx = htmlText.indexOf('id="add-phone-staff"');
+  assert.ok(addPhoneIdx >= 0, "add-phone button missing");
+  assert.ok(addStaffIdx > addPhoneIdx, "add-phone-staff must sit beside add-phone");
+  assert.match(htmlText, /id="add-phone-staff"><option value="">Manual login<\/option>/);
   const js = await f.call("/rig/rig.js");
   assert.equal(js.status, 200);
   const source = await js.text();
   assert.equal(source.includes("innerHTML"), false);
   assert.match(source, /textContent/);
   assert.match(source, /const activeSlots = \[\]/);
+  assert.match(source, /const ACTIVE_SLOT_LIMIT = 3/);
   assert.match(source, /function activateSlot\(slotId\)/);
   assert.match(source, /function layoutPhones\(\)/);
   assert.match(source, /phone-parked/);
@@ -329,7 +337,7 @@ await runTest("rig workbench keeps two active phones, thumbnail switching, XSS e
   assert.ok(layout, "layoutPhones missing from rig.js");
   assert.equal(layout[0].includes("appendChild"), false);
   assert.match(source, /Not signed in/);
-  assert.match(source, /activeSlots\[1\] = slotId/);
+  assert.match(source, /activeSlots\[ACTIVE_SLOT_LIMIT - 1\] = slotId/);
   const activate = source.match(/function activateSlot\(slotId\) \{[\s\S]*?\n\}/);
   assert.ok(activate, "activateSlot missing from rig.js");
   assert.equal(activate[0].includes("iframe"), false);
@@ -339,6 +347,55 @@ await runTest("rig workbench keeps two active phones, thumbnail switching, XSS e
   const formatFeedTimeMyt = new Function(formatter[0] + "; return formatFeedTimeMyt;")() as (iso: string) => string;
   assert.equal(formatFeedTimeMyt("2026-12-31T05:14:52.677Z"), "31 Dec, 13:14:52 MYT");
   assert.equal(formatFeedTimeMyt(""), "");
+});
+
+await runTest("rig staff dropdowns survive polling and parked thumbnails stay compact", async () => {
+  const f = await fixture(true);
+  const html = await f.call("/rig");
+  assert.equal(html.status, 200);
+  const htmlText = await html.text();
+  const toolbar = htmlText.match(/<div class="toolbar">[\s\S]*?<\/div>/);
+  assert.ok(toolbar, "phones toolbar missing");
+  assert.match(toolbar[0], /id="add-phone"/);
+  assert.match(toolbar[0], /id="add-phone-staff"/);
+  assert.ok(toolbar[0].indexOf('id="add-phone"') < toolbar[0].indexOf('id="add-phone-staff"'));
+  const js = await f.call("/rig/rig.js");
+  assert.equal(js.status, 200);
+  const source = await js.text();
+  const signatureFn = source.match(/function staffSignature\(list\) \{[\s\S]*?\n\}/);
+  assert.ok(signatureFn, "staffSignature missing from rig.js");
+  const staffSignature = new Function(signatureFn[0] + "; return staffSignature;")() as (list: Array<Record<string, string>>) => string;
+  assert.equal(
+    staffSignature([
+      { uid: "u1", nickname: "Mei", name: "HK Staff", role: "staff", department: "Housekeeping" },
+      { uid: "u2", nickname: "Siti", name: "HK Staff Two", role: "staff", department: "Housekeeping" },
+    ]),
+    "u1|Mei|HK Staff|staff|Housekeeping;u2|Siti|HK Staff Two|staff|Housekeeping",
+  );
+  const rebuild = source.match(/function rebuildStaffSelect\(select, signature\) \{[\s\S]*?\n\}/);
+  assert.ok(rebuild, "rebuildStaffSelect missing from rig.js");
+  assert.match(rebuild[0], /document\.activeElement === select/);
+  assert.match(rebuild[0], /select\.dataset\.staffSig === signature/);
+  assert.match(rebuild[0], /lastStaffSignature === signature/);
+  assert.match(rebuild[0], /staff signature unchanged/);
+  assert.match(rebuild[0], /select is focused/);
+  const refresh = source.match(/function refreshStaffSelects\(\) \{[\s\S]*?\n\}/);
+  assert.ok(refresh, "refreshStaffSelects missing from rig.js");
+  assert.match(refresh[0], /staffSignature\(staff\)/);
+  assert.match(refresh[0], /rebuildStaffSelect/);
+  assert.match(refresh[0], /lastStaffSignature = signature/);
+  assert.equal(refresh[0].includes("staffOptions("), false);
+  assert.equal(refresh[0].includes("clear("), false);
+  const thumbs = source.match(/function renderThumbs\(\) \{[\s\S]*?\n\}/);
+  assert.ok(thumbs, "renderThumbs missing from rig.js");
+  assert.match(thumbs[0], /parkedPhones\(\)/);
+  assert.match(thumbs[0], /phones\.length <= ACTIVE_SLOT_LIMIT/);
+  assert.match(source, /function parkedPhones\(\) \{[\s\S]*?!activeSlots\.includes\(phone\.slotId\)/);
+  assert.match(thumbs[0], /for \(const phone of parked\)/);
+  assert.equal(thumbs[0].includes("for (const phone of phones)"), false);
+  assert.match(source, /id="add-phone-staff"|getElementById\("add-phone-staff"\)/);
+  assert.match(source, /\/rig-api\/quick-login/);
+  assert.match(source, /pendingUid/);
 });
 
 const failed = results.filter((r) => !r.pass);
