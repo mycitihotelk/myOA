@@ -8,6 +8,7 @@ import { applyLeave, cancelLeave, decideLeave, getLeaveBalances, listLeaveReques
 import { confirmCarryForward, decideCarryForward, decideLeaveDeletion, getLeaveAdminOverview, requestCarryForward, requestLeaveDeletion, settleNegativeLeave } from "./leave-admin.ts";
 import { clockOtPunch, createOtRequest, decideOtRequest, listOtRequests, nearbyRegularShifts, submitEmergencyOtPostMidnightEndTime } from "./ot.ts";
 import { canAccessPerson, canManageRoster, canViewStatutoryLeaveEntitlements } from "./rbac.ts";
+import { getOnDutySnapshot } from "./on-duty.ts";
 import { formatOperationalHoursCsv, getMonthlyOperationalHours, getOperationalHoursReport, getOtHoursReport, getPersonAttendanceRegister } from "./reports.ts";
 import { releaseTopUpDutiesForUid, runDispatch } from "./hk-workflow.ts";
 import {
@@ -51,6 +52,16 @@ export function mountWorkforceRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
     const scope = opsScopeFromContext(ctx, eventBus, sql);
     return { now, sql, db, ctx, actor, scope, request: c.req.raw };
   };
+
+  app.get("/api/on-duty", async (c) => {
+    const { sql, ctx, actor, now, request } = await withActor(c);
+    const url = new URL(request.url);
+    const snapshot = await getOnDutySnapshot(sql, ctx, actor, {
+      at: url.searchParams.get("at"),
+      compareAt: url.searchParams.get("compareAt"),
+    }, now);
+    return jsonResponse(request, snapshot);
+  });
 
   app.get("/api/attendance/today", async (c) => {
     const { db, actor, now, scope, request } = await withActor(c);

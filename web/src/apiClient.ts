@@ -961,6 +961,48 @@ export interface ServerStaffRequest {
   canDecide: boolean;
 }
 
+export interface OnDutyPerson {
+  userId: string;
+  displayName: string;
+  role: string;
+  department: string;
+  type: "shift" | "ot" | "shift+ot";
+  shiftCode: string | null;
+  shiftWindow: string | null;
+  otWindow: string | null;
+  clockStatus: "clocked_in" | "scheduled" | "on_ot";
+  isClockedIn: boolean;
+}
+
+export interface OnDutyDepartment {
+  department: string;
+  onDutyCount: number;
+  otCount: number;
+  staff: OnDutyPerson[];
+}
+
+export interface OnDutySnapshot {
+  at: string;
+  atMytDate: string;
+  atMytTime: string;
+  live: boolean;
+  compareAt: string | null;
+  totalOnDuty: number;
+  totalOnOt: number;
+  departments: OnDutyDepartment[];
+  staff: OnDutyPerson[];
+  cameOnDuty: OnDutyPerson[];
+  wentOffDuty: OnDutyPerson[];
+}
+
+export async function apiGetOnDuty(opts: { at?: string; compareAt?: string } = {}): Promise<OnDutySnapshot> {
+  const params = new URLSearchParams();
+  if (opts.at) params.set("at", opts.at);
+  if (opts.compareAt) params.set("compareAt", opts.compareAt);
+  const qs = params.toString();
+  return apiReq("/api/on-duty" + (qs ? "?" + qs : ""));
+}
+
 export async function apiListStaffRequests(): Promise<{ staffRequests: ServerStaffRequest[] }> {
   return apiReq("/api/staff-requests");
 }
