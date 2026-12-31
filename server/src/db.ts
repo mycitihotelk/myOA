@@ -110,6 +110,22 @@ export function normalizeMobile(raw: string): string {
   return normalized;
 }
 
+export function normalizeEmail(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new ApiError(400, "INVALID_EMAIL", "Email must be text.");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 254) {
+    throw new ApiError(400, "INVALID_EMAIL", "Email must be 254 characters or fewer.");
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+    throw new ApiError(400, "INVALID_EMAIL", "Enter a valid email address.");
+  }
+  return trimmed.toLowerCase();
+}
+
 export function isValidIsoDate(raw: unknown): raw is string {
   if (typeof raw !== "string") return false;
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);

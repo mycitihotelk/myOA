@@ -1,7 +1,7 @@
 import { appendAuditLog } from "./audit-log.ts";
 import { computeAnnualLeaveEntitlement, isValidLeaveDays } from "./labor-law-leave.ts";
 import { exposedCarryForward } from "./leave.ts";
-import { ApiError, klParts, normalizeMobile, randomToken, sha256Hex, type SqlDatabase } from "./db.ts";
+import { ApiError, klParts, normalizeEmail, normalizeMobile, randomToken, sha256Hex, type SqlDatabase } from "./db.ts";
 import {
   assertCanGrantAssignableRole,
   assertCanGrantRole,
@@ -543,11 +543,20 @@ export async function createUserProfile(
   if (input.canActAsHm && !hasRole(actor, "superuser")) {
     throw new ApiError(403, "FORBIDDEN", "Only a Superuser may grant Admin + HM authority.");
   }
+  if (typeof input.mobile !== "string" || input.mobile.trim().length > 32) {
+    throw new ApiError(400, "INVALID_MOBILE", "Valid mobile number (9-15 digits) is required.");
+  }
   const mobile = normalizeMobile(input.mobile);
   if (!mobile) throw new ApiError(400, "INVALID_MOBILE", "Valid mobile number (9-15 digits) is required.");
 
   const existing = await db.first<{ uid: string }>("SELECT uid FROM users WHERE mobile = ?", [mobile]);
   if (existing) throw new ApiError(409, "MOBILE_EXISTS", "Mobile number is already registered.");
+
+  const email = normalizeEmail(input.email);
+  if (email) {
+    const emailTaken = await db.first<{ uid: string }>("SELECT uid FROM users WHERE email IS NOT NULL AND LOWER(email) = ?", [email]);
+    if (emailTaken) throw new ApiError(409, "EMAIL_EXISTS", "Email address is already registered.");
+  }
 
   const uid = input.uid ?? `U-${crypto.randomUUID().slice(0, 8)}`;
   const passwordHash = input.password ? await hashPassword(input.password) : null;
@@ -576,7 +585,7 @@ export async function createUserProfile(
       input.staffCode ?? null,
       input.name.trim(),
       mobile,
-      input.email ?? null,
+      email,
       resolvedRole,
       resolvedRole === "superuser" ? "" : resolvedDept,
       JSON.stringify(resolvedRoles),
@@ -642,6 +651,8 @@ export async function updateUserRoleOrStatus(
     birthdayMmdd?: string | null;
     nickname?: string | null;
     name?: string;
+    mobile?: string;
+    email?: string | null;
     alEntitlement?: number;
     mcEntitlement?: number;
     hospEntitlement?: number;
@@ -764,6 +775,25 @@ export async function updateUserRoleOrStatus(
     if (!isValidLeaveDays(value, 0)) throw new ApiError(400, "INVALID_LEAVE_ENTITLEMENT", `${label} entitlement must be between 0 and 366 days in half-day steps.`);
   }
   const nextGender = patch.gender !== undefined ? normalizeGender(patch.gender) : String(existing.gender ?? "");
+  let nextMobile = existing.mobile;
+  if (patch.mobile !== undefined) {
+    if (typeof patch.mobile !== "string" || patch.mobile.trim().length > 32) {
+      throw new ApiError(400, "INVALID_MOBILE", "Valid mobile number (9-15 digits) is required.");
+    }
+    const normalizedMobile = normalizeMobile(patch.mobile);
+    if (!normalizedMobile) throw new ApiError(400, "INVALID_MOBILE", "Valid mobile number (9-15 digits) is required.");
+    const mobileTaken = await db.first<{ uid: string }>("SELECT uid FROM users WHERE mobile = ? AND uid != ?", [normalizedMobile, targetUid]);
+    if (mobileTaken) throw new ApiError(409, "MOBILE_EXISTS", "Mobile number is already registered.");
+    nextMobile = normalizedMobile;
+  }
+  let nextEmail = existing.email;
+  if (patch.email !== undefined) {
+    nextEmail = normalizeEmail(patch.email);
+    if (nextEmail) {
+      const emailTaken = await db.first<{ uid: string }>("SELECT uid FROM users WHERE email IS NOT NULL AND LOWER(email) = ? AND uid != ?", [nextEmail, targetUid]);
+      if (emailTaken) throw new ApiError(409, "EMAIL_EXISTS", "Email address is already registered.");
+    }
+  }
   let nextCf = existing.al_carry_forward ?? 0;
   let nextCfYear = existing.al_carry_forward_year ?? null;
   let nextCfConfirmed = existing.al_carry_forward_confirmed ?? 0;
@@ -788,7 +818,7 @@ export async function updateUserRoleOrStatus(
      SET al_entitlement = ?, role = ?, department = ?, roles_json = ?, can_act_as_hm = ?, can_claim_ot = ?, active = ?, resign_date = ?, attendance_starts_from = ?,
          anywhere = ?, default_shift_code = ?, birthday_mmdd = ?, nickname = ?, name = ?, mc_entitlement = ?, hosp_entitlement = ?,
          maternity_entitlement = ?, paternity_entitlement = ?, compassionate_entitlement = ?, marriage_entitlement = ?, gender = ?,
-         al_carry_forward = ?, al_carry_forward_year = ?, al_carry_forward_confirmed = ?, version = version + 1, updated_at = ?
+         al_carry_forward = ?, al_carry_forward_year = ?, al_carry_forward_confirmed = ?, mobile = ?, email = ?, version = version + 1, updated_at = ?
      WHERE uid = ? AND version = ?`,
     [
       nextAl,
@@ -815,6 +845,8 @@ export async function updateUserRoleOrStatus(
       nextCf,
       nextCfYear,
       nextCfConfirmed,
+      nextMobile,
+      nextEmail,
       nowIso,
       targetUid,
       existing.version,
@@ -1110,6 +1142,7 @@ export async function createPasswordReset(
      VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
     [resetId, targetUid, tokenHash, actor.uid, expiresAt, nowIso],
   );
+  await revokeAllSessionsForUser(db, targetUid, nowIso);
 
   if (isHigherPrivilegeTarget) {
     // Deliver recovery notice to the account owner rather than exposing raw token to initiating Admin

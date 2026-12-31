@@ -54,7 +54,7 @@ for (const f of ICON_FILES) fs.copyFileSync(path.join(publicDir, f), path.join(d
 // ---- Web app manifest ----
 const manifest = {
   id: "/",
-  name: "MyCiti Operations App",
+  name: "MyCiti Operations App (MyOA)",
   short_name: "MyOA",
   description: "MyCiti Hotel Kuala Lumpur Staff Operations App",
   start_url: "/",

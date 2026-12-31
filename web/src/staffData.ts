@@ -115,7 +115,8 @@ export interface AttPerson {
   staffCode: string;
   name: string;
   nickname?: string;
-  phone: string; // mobile
+  phone: string;
+  email?: string;
   role: RoleId | "other";
   assignedRoles?: AssignableRole[];
   dept: DeptName;

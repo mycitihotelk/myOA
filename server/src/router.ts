@@ -377,6 +377,8 @@ export async function handleRequest(
         birthdayMmdd?: string | null;
         nickname?: string | null;
         name?: string;
+        mobile?: string;
+        email?: string | null;
         alEntitlement?: number;
         mcEntitlement?: number;
         hospEntitlement?: number;
