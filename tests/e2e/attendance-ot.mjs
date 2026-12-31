@@ -55,9 +55,9 @@ try {
   // G1. Staff (Siti HK Attendant) sees full Attendance v33 Apply for Overtime form + all 3 OT types & 4 Day Types/Rates
   const selOpts = await page.locator("select option").allTextContents();
   const hasAllTypes =
-    selOpts.some((x) => x.includes("Standard / After-Shift OT")) &&
-    selOpts.some((x) => x.includes("Advance / Planned OT")) &&
-    selOpts.some((x) => x.includes("Emergency / Replacement Cover OT"));
+    selOpts.includes("Standard") &&
+    selOpts.includes("Planned") &&
+    selOpts.includes("Emergency");
   const hasAllRates =
     selOpts.some((x) => x.includes("Working Day (1.5x)")) &&
     selOpts.some((x) => x.includes("Rest Day (2.0x)")) &&
