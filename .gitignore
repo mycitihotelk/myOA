@@ -18,6 +18,7 @@ backups/
 *.sqlite
 *.sqlite3
 *.db
+test-rig/.data/
 playwright-report/
 test-results/
 .tmp-*/
