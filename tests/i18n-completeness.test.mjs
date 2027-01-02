@@ -93,7 +93,7 @@ for (const phrase of reported) {
       const lineStart = src.lastIndexOf("\n", idx) + 1;
       const line = src.slice(lineStart, src.indexOf("\n", idx) === -1 ? src.length : src.indexOf("\n", idx));
       const definition = /\b(title|desc|sub):\s*"/.test(line) || /\?\s*"[^"]*"\s*:\s*"/.test(line);
-      const wrapped = /(tx|tr)\(/.test(before) || definition;
+      const wrapped = /(tx|tr)\(/.test(before) || definition || /(?:tx|tr)\(\s*(?:[^,\n]+,\s*)?"[^"]*$/.test(src.slice(Math.max(0, idx - 240), idx));
       if (!wrapped) hits.push(path.relative(webSrc, f) + " :: " + src.slice(Math.max(0, idx - 40), idx + phrase.length + 10).replace(/\s+/g, " "));
       idx += phrase.length;
     }

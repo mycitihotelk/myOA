@@ -84,7 +84,7 @@ export function collectSetCookies(headers: Headers): string[] {
 }
 
 export function injectSlotHtml(html: string, slotId: string): string {
-  const boot = "<script>window.__MYOA_API_BASE__=" + JSON.stringify("/slot/" + slotId) + ";</script>";
+  const boot = "<script>window.__MYOA_API_BASE__=" + JSON.stringify("/slot/" + slotId) + ";window.__MYOA_SLOT_HOTEL_GEO__={lat:3.151217,lng:101.696186,accuracyM:10};</script>";
   if (html.includes("<script src=\"/app.js\">")) {
     return html.replace("<script src=\"/app.js\">", boot + "<script src=\"/app.js\">");
   }

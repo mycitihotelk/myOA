@@ -633,6 +633,10 @@ export async function clockOtPunch(
   if (action === "ot_in") await assertOtClockInAllowed(db, user, row, bounds, now, scope);
 
   const geoCheck = await verifyLocationForPunch(db, user, action, geo, now, requestIp, scope);
+  if (!geoCheck.allowed) {
+    console.info("ot.clock_in blocked: location verification failed", { uid: actor.uid, otId, code: geoCheck.failureCode || "LOCATION_VERIFICATION_FAILED" });
+    throw new ApiError(403, geoCheck.failureCode || "LOCATION_VERIFICATION_FAILED", geoCheck.failureMessage || "Clock-in failed — location verification failed.");
+  }
   const flags: string[] = JSON.parse(row.ot_flags_json || "[]");
   for (const f of geoCheck.flags) {
     if (!flags.includes(f)) flags.push(f);

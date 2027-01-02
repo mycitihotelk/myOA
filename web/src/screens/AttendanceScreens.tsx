@@ -3,7 +3,7 @@ import { apiClock, apiAdjustAttendance,
   apiChangePassword,
   apiClockOt,
   apiMonthLock,
-  apiMonthUnlock, apiCreateOt, apiDecideOt, apiGetEffectiveRoster, apiPublishRoster, apiSaveRosterDraft, isLiveServerMode, leaveTypeToServer } from "../apiClient";
+  apiMonthUnlock, apiCreateOt, apiDecideOt, apiGetEffectiveRoster, apiPublishRoster, apiSaveRosterDraft, getApiBase, isLiveServerMode, leaveTypeToServer } from "../apiClient";
 
 import { DeptName, StaffProfile, displayName, shownStaffName } from "../types";
 import {
@@ -141,8 +141,26 @@ export type ShiftPunchResult = {
 
 let punchInFlight = false;
 
+function testRigHotelGeo(): { lat: number; lng: number; accuracyM: number } | null {
+  if (typeof window === "undefined") return null;
+  const injected = (window as unknown as { __MYOA_SLOT_HOTEL_GEO__?: { lat?: number; lng?: number; accuracyM?: number } }).__MYOA_SLOT_HOTEL_GEO__;
+  if (!injected || typeof injected.lat !== "number" || typeof injected.lng !== "number") {
+    if (getApiBase().startsWith("/slot/")) {
+      console.info("Test-rig Hotel GPS skipped: slot page is missing injected hotel coordinates");
+    }
+    return null;
+  }
+  return { lat: injected.lat, lng: injected.lng, accuracyM: typeof injected.accuracyM === "number" ? injected.accuracyM : 10 };
+}
+
 export function readHotelGeo(): Promise<{ lat?: number; lng?: number; accuracyM?: number }> {
   return new Promise((resolve) => {
+    const slotGeo = testRigHotelGeo();
+    if (slotGeo) {
+      console.info("Hotel GPS used test-rig slot hotel coordinates");
+      resolve(slotGeo);
+      return;
+    }
     if (typeof navigator === "undefined" || !navigator.geolocation) {
       console.info("Hotel GPS skipped: geolocation is unavailable");
       resolve({});
@@ -189,7 +207,7 @@ export async function executeShiftPunch(opts: {
     return { ok: false, error };
   }
   if (!online) {
-    const error = "Online-only clock-in: wait until internet & Hotel GPS return — no outage bypass";
+    const error = tx("Clock-in failed — no internet connection. What to do: Connect to Staff Wi-Fi or mobile data and try again.");
     onToast(error);
     return { ok: false, error };
   }
@@ -369,7 +387,7 @@ function readGeo(): Promise<{ lat?: number; lng?: number; accuracyM?: number }> 
   return readHotelGeo();
 }
 
-export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compact, onEndShift }: P & { compact?: boolean; onEndShift?: () => void }) {
+export function ClockCard({ sa, setSa, staff, onToast, online = true, onEndShift }: P & { onEndShift?: () => void }) {
   useTick(30000);
   React.useEffect(() => {
     const ts = Date.now();
@@ -394,7 +412,20 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compac
   const [gpsDistanceM, setGpsDistanceM] = useState<number | null>(null);
   const measureGps = () => {
     setGpsDistanceM(null);
-    if (!isLiveServerMode() || typeof navigator === "undefined" || !navigator.geolocation) return;
+    if (!isLiveServerMode()) return;
+    const slotGeo = testRigHotelGeo();
+    if (slotGeo) {
+      const toRad = (d: number) => (d * Math.PI) / 180;
+      const dLat = toRad(sa.adminCfg.hotelLat - slotGeo.lat);
+      const dLng = toRad(sa.adminCfg.hotelLng - slotGeo.lng);
+      const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(slotGeo.lat)) * Math.cos(toRad(sa.adminCfg.hotelLat)) * Math.sin(dLng / 2) ** 2;
+      setGpsDistanceM(Math.round(2 * 6371000 * Math.asin(Math.sqrt(a))));
+      return;
+    }
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      console.info("Hotel GPS measure skipped: geolocation is unavailable");
+      return;
+    }
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         const toRad = (d: number) => (d * Math.PI) / 180;
@@ -407,7 +438,6 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compac
       { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 }
     );
   };
-  const gpsLabel = isLiveServerMode() ? (gpsDistanceM == null ? "GPS pending" : gpsDistanceM + "m") : "12m";
   const [clockErr, setClockErr] = useState<string>("");
   const [newPwd, setNewPwd] = useState("");
 
@@ -437,7 +467,6 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compac
 
   const now = Date.now();
   const live = isLiveServerMode();
-  const wifiActive = Boolean(sa.hotelWifi?.active);
   const shiftDate = me.clockWorkDate || (isIn && me.shiftType === "night" && me.overnightPunchDate) || todayKl;
   const regular = regularShiftOn(sa, me, shiftDate) || (() => {
     // Someone who clocked in on a non-working day still uses their default shift end.
@@ -507,7 +536,10 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compac
       return;
     }
     if (!online) {
-      onToast("OT clock-in requires online Hotel GPS verification");
+      const error = tx("Clock-in failed — no internet connection. What to do: Connect to Staff Wi-Fi or mobile data and try again.");
+      console.info("OT clock skipped: device is offline");
+      setClockErr(error);
+      onToast(error);
       return;
     }
     let t = nowShortTime();
@@ -544,7 +576,7 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compac
   };
 
   const errorStrip = clockErr && (
-    <div className="alert-strip red" data-testid="clock-error" style={{ marginTop: 8 }}>{clockErr}</div>
+    <div className="alert-strip red" data-testid="clock-error" style={{ marginTop: 8 }}>{tx(clockErr)}</div>
   );
 
   if (isIn && !openOt && clockOutOpensMs !== null && now < clockOutOpensMs) {
@@ -577,7 +609,7 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compac
   const title = activeOt
     ? (openOt ? otKind + " clocked in at " + fmtClock(openOt.otClockIn) : "Clock In for " + otKind)
     : isIn ? tr(lang, "Clocked in") + " " + me.clockIn : (me.clockOut && (!me.clockWorkDate || me.clockWorkDate === todayKl) ? tx("Clocked out at") + " " + me.clockOut : tr(lang, "Not clocked in yet"));
-  const pillText = openOt ? "● " + tx("On") + " " + otKind : activeOt ? otKind + " " + tx("Ready") : isIn ? "● " + tx("Clocked In") : tx("Not In");
+  const pillText = openOt ? "● " + tx("On") + " " + otKind : activeOt ? otKind + " " + tx("Ready") : "● " + tx("Clocked In");
   const clockInGate = shiftClockInGate(sa, me, todayKl, now);
   const showShiftIn = mode === "in" && !clockInGate.otActive && !(shiftFinished && (live || upcomingOt));
 
@@ -596,7 +628,7 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compac
             </div>
           ) : (
             <div className="small" style={{ marginTop: 2 }}>
-              {me.shift} {tx("· Auto shift break (")}{me.autoBreakMin}{tx("m — no manual Break button) · On shift")} <strong>{shiftDuration(me.clockIn, me.clockOut, me.autoBreakMin)}</strong>
+              {tx("SHIFT")} {me.shift}
             </div>
           )}
           {me.shiftType === "night" && isIn && (
@@ -605,12 +637,12 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compac
             </div>
 )}
         </div>
-        <span className={"pill " + (isIn || openOt ? "p-green" : activeOt ? "p-blue" : "p-amber")}>{pillText}</span>
+        {(isIn || openOt || activeOt) && <span className={"pill " + (isIn || openOt ? "p-green" : "p-blue")}>{pillText}</span>}
       </div>
 
       {!online && (
         <div className="box red small" style={{ marginTop: 8, marginBottom: 0 }}>
-          <strong>{tx("Offline:")}</strong> {tx("Clock-In & Clock-Out require live internet & Hotel GPS verification — no outage bypass.")}
+          {tx("Clock-in failed — no internet connection. What to do: Connect to Staff Wi-Fi or mobile data and try again.")}
         </div>
 )}
       {isResigned && (
@@ -669,24 +701,11 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compac
 
       {preview ? (
         <div className="clock-preview" style={{ marginTop: 10 }}>
-          <div className="selfie" style={{ width: "auto", minWidth: 110, padding: "8px 10px" }}>
-            <span>{tx("📍 Hotel GPS")}</span>
-            <small>{tx("No selfie")}</small>
-          </div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontWeight: 800 }}>
-              {preview === "ot_in" ? "" + tx("Clock in for") + " " + otKind : preview === "ot_out" ? "" + tx("Clock out of") + " " + otKind : "" + tx("Clock") + " " + preview} {tx("now? Time stamped by server.")}
-            </div>
-            <div className="small" style={{ marginTop: 2 }}>{tx("📍 Hotel GPS:")} {gpsLabel === "GPS pending" ? tx("GPS pending") : gpsLabel + " " + tx("from hotel") + ""} · {sa.adminCfg.geoRadiusM}{tx("m geofence · 🛡 Fake-GPS check")}</div>
-            <div className="small" style={{ marginTop: 2, color: "#475569" }}>
-              <em>{tx("Clock-In Location: GPS inside Hotel radius + fake-GPS check")}{wifiActive ? " " + tx("+ Hotel Wi-Fi verification") + "" : ""} {tx("(plus Admin Anywhere exemption).")}</em>
-            </div>
-            <div className="row-start" style={{ marginTop: 8 }}>
-              <button className="btn green sm" disabled={!online || busy} onClick={() => (preview === "ot_in" ? commitOtClock("in") : preview === "ot_out" ? commitOtClock("out") : commitShift(preview))}>
-                {tx("Confirm Clock")} {preview === "ot_in" ? "in" : preview === "ot_out" ? "out" : preview}
-              </button>
-              <button className="btn grey sm" disabled={busy} onClick={() => setPreview(null)}>{tx("Cancel")}</button>
-            </div>
+          <div className="row-start">
+            <button className="btn green sm" disabled={!online || busy} onClick={() => (preview === "ot_in" ? commitOtClock("in") : preview === "ot_out" ? commitOtClock("out") : commitShift(preview))}>
+              {tx("Confirm Clock")} {preview === "ot_in" ? "in" : preview === "ot_out" ? "out" : preview}
+            </button>
+            <button className="btn grey sm" disabled={busy} onClick={() => setPreview(null)}>{tx("Cancel")}</button>
           </div>
         </div>
       ) : (
@@ -709,14 +728,10 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, go, compac
             </button>
           )}
           {mode === "ot_out" && <button className="btn red" data-testid="ot-clock-out" disabled={!online} onClick={() => { measureGps(); setPreview("ot_out"); }}>{tx("Clock Out of")} {otKind}</button>}
-          {compact && go && <button className="btn grey" onClick={() => go("attendance")}>{tr(lang, "Attendance details")}</button>}
         </div>
       )}
 
       {errorStrip}
-      {wifiActive && !me.anywhere && (
-        <div className="clock-wifi-hint" data-testid="clock-wifi-hint">{tx("Connect to Staff Wi-Fi (on iPhone, turn off iCloud Private Relay) for verified clock-in.")}</div>
-      )}
     </div>
   );
 }

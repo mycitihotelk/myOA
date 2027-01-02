@@ -396,11 +396,13 @@ await runTest("07. Clock Engine: 120m geofence, fake-GPS + clock_failures, 10-mi
   // Roster & publish Siti on Sunday 2026-12-20 for MORN (08:00-17:00) so dayType='W'
   await saveRosterDraft(db, hkHodUser, { uid: "U-SITI", yearMonth: "2026-12", days: { "2026-12-20": { dayType: "W", shiftCode: "MORN" } } }, BASE_TIME);
   await publishRoster(db, hkHodUser, { uids: ["U-SITI"], yearMonth: "2026-12" }, BASE_TIME);
-  // Q6=B: Outside 120m geofence & mocked GPS are saved & flagged for HOD review + logged in clock_failures
-  const farPunch = await recordClockPunch(db, staffSiti, { action: "in", geo: { lat: 3.1600, lng: 101.7000, accuracyM: 10 } }, new Date("2026-12-19T00:05:00.000Z"));
-  assert.equal(farPunch.gpsFlagged, true);
-  assert.equal(farPunch.reviewRequired, true);
-  assert.ok(farPunch.flags.includes("outside_geofence"));
+  await assert.rejects(
+    () => recordClockPunch(db, staffSiti, { action: "in", geo: { lat: 3.1600, lng: 101.7000, accuracyM: 10 } }, new Date("2026-12-19T00:05:00.000Z")),
+    (e) => e.status === 403 && e.code === "OUTSIDE_GEOFENCE",
+  );
+  const blockedFar = await db.first("SELECT clock_in_at FROM attendance_daily_ledger WHERE uid = 'U-SITI' AND work_date = '2026-12-19'");
+  assert.equal(blockedFar?.clock_in_at ?? null, null);
+  await recordClockPunch(db, staffSiti, { action: "in", geo: { lat: HOTEL_LAT, lng: HOTEL_LNG, accuracyM: 10 } }, new Date("2026-12-19T00:05:00.000Z"));
   const mockOut = await recordClockPunch(db, staffSiti, { action: "out", geo: { lat: HOTEL_LAT, lng: HOTEL_LNG, accuracyM: 10, isMocked: true } }, new Date("2026-12-19T09:05:00.000Z"));
   assert.equal(mockOut.gpsFlagged, true);
   assert.ok(mockOut.flags.includes("mock_provider"));
@@ -890,32 +892,32 @@ await runTest("18. Workflows (W13-W22): GPS Q6=B flagging, OT Q8=C/Q11=A post-re
     const hod = await createUserProfile(db, su, { uid: "u-hod-2", staffCode: "HK-HOD2", name: "HK HOD2", mobile: "+60129100003", role: "hod", department: "Housekeeping", password: "HodPassword!1" });
     const staff = await createUserProfile(db, su, { uid: "u-st-2", staffCode: "HK-02", name: "HK Two", mobile: "+60129100004", role: "staff", department: "Housekeeping", password: "StaffPassword!1" });
 
-    // Q6=B: missing/indoor GPS still records punch with gpsFlagged=true & logs clock_failures
-    const clk = await recordClockPunch(db, staff, { action: "in", indoorFallback: true }, new Date("2026-12-10T00:05:00Z"));
-    assert.equal(clk.gpsFlagged, true);
+    await assert.rejects(
+      () => recordClockPunch(db, staff, { action: "in", geo: {} }, new Date("2026-12-10T00:05:00Z")),
+      (e) => e.status === 403 && e.code === "GPS_REQUIRED",
+    );
     const failures = await db.all("SELECT * FROM clock_failures WHERE uid = ?", [staff.uid]);
     assert.ok(failures.length >= 1);
+    const hotelGeo = { lat: HOTEL_LAT, lng: HOTEL_LNG, accuracyM: 12 };
+    const clk = await recordClockPunch(db, staff, { action: "in", geo: hotelGeo }, new Date("2026-12-10T00:05:00Z"));
+    assert.equal(clk.gpsFlagged, false);
 
-    // Self-adjust blocked (403); impossible hours rejected (400)
-    const hodClk = await recordClockPunch(db, hod, { action: "in", indoorFallback: true }, new Date("2026-12-10T00:05:00Z"));
+    const hodClk = await recordClockPunch(db, hod, { action: "in", geo: hotelGeo }, new Date("2026-12-10T00:05:00Z"));
     await assert.rejects(() => manualAdjustAttendance(db, hod, hodClk.ledger.id, { clockInTime: "08:00", clockOutTime: "17:00", reason: "Self" }), (e) => e.status === 403);
     await assert.rejects(() => manualAdjustAttendance(db, hm, clk.ledger.id, { normalShiftHours: 28, reason: "Too high" }), (e) => e.status === 400);
 
-    // Q8=C: Normal OT cannot clock in before approval (403); Emergency OT allowed with flag
     const normOt = await createOtRequest(db, staff, { workDate: "2026-12-11", startTime: "18:00", endTime: "20:00", reason: "Normal" }, new Date("2026-12-11T09:00:00Z"));
-    await assert.rejects(() => clockOtPunch(db, staff, normOt.id, "ot_in", new Date("2026-12-11T10:00:00Z")), (e) => e.status === 403);
+    await assert.rejects(() => clockOtPunch(db, staff, normOt.id, "ot_in", hotelGeo, new Date("2026-12-11T10:00:00Z")), (e) => e.status === 403);
     const emergOt = await createOtRequest(db, staff, { workDate: "2026-12-12", startTime: "18:00", endTime: "20:00", isEmergency: true, replacesUid: hod.uid, reason: "Urgent leak" }, new Date("2026-12-12T09:00:00Z"));
     await recordClockPunch(db, staff, { action: "out", geo: {} }, new Date("2026-12-10T09:00:00Z"));
-    const emIn = await clockOtPunch(db, staff, emergOt.id, "ot_in", {}, new Date("2026-12-12T10:00:00Z"));
+    const emIn = await clockOtPunch(db, staff, emergOt.id, "ot_in", hotelGeo, new Date("2026-12-12T10:00:00Z"));
     await clockOtPunch(db, staff, emergOt.id, "ot_out", {}, new Date("2026-12-12T12:00:00Z"));
     const emRow = await db.first("SELECT ot_flags_json FROM ot_requests WHERE id = ?", [emergOt.id]); assert.ok(String(emRow?.ot_flags_json || "").includes("unapproved_ot"));
 
-    // Q11=A: 4h auto-approve -> HM post-review reject reverses verified OT hours in ledger
     await decideOtRequest(db, hod, normOt.id, "approve", "OK", new Date("2026-12-11T09:10:00Z"));
     await runCronTick(db, new Date("2026-12-11T14:00:00Z"));
     const autoRow = await db.first("SELECT status FROM ot_requests WHERE id = ?", [normOt.id]);
     assert.equal(autoRow.status, "auto_approved");
-    const hotelGeo = { lat: 3.1516, lng: 101.6968, accuracy: 12 };
     await clockOtPunch(db, staff, normOt.id, "ot_in", hotelGeo, new Date("2026-12-11T10:00:00Z"));
     await clockOtPunch(db, staff, normOt.id, "ot_out", hotelGeo, new Date("2026-12-11T12:00:00Z"));
     await decideOtRequest(db, hm, normOt.id, "reject", "Not authorized", new Date("2026-12-11T14:30:00Z"));
@@ -3123,8 +3125,11 @@ await runTest("GR-108d. Hotel Wi-Fi IP sync: X-Sync-Key auth, private IP rejecti
     // Before the first sync the 120m GPS check is unchanged.
     assert.equal((await call("GET", "/api/attendance/today", a.token)).body.hotelWifiActive, false);
     const before = await punch(sup, "in", { lat: HOTEL_LAT + 0.0018, lng: HOTEL_LNG, accuracyM: 10 }, hotelIp, "08:00");
-    assert.ok(before.body.flags.includes("outside_geofence"));
-    assert.ok(!before.body.flags.some((x) => x.includes("hotel_wifi")));
+    assert.equal(before.status, 403);
+    assert.equal(before.body.error, "OUTSIDE_GEOFENCE");
+    assert.equal(await db.first("SELECT clock_in_at FROM attendance_daily_ledger WHERE uid = ?", [sup.uid]), null);
+    const supIn = await punch(sup, "in", G108_GEO, hotelIp, "08:00");
+    assert.equal(supIn.status, 200);
 
     assert.equal((await syncIp(hotelIp, "wrong")).status, 401);
     assert.equal((await call("POST", "/api/sync/hotel-ip", hm.token, {}, f.now, { "cf-connecting-ip": hotelIp }, env)).status, 401);
@@ -3157,20 +3162,21 @@ await runTest("GR-108d. Hotel Wi-Fi IP sync: X-Sync-Key auth, private IP rejecti
     assert.equal(mock.body.gpsFlagged, true);
 
     const off = await punch(b, "in", G108_GEO, "198.51.100.7", "08:00");
-    assert.equal(off.status, 200);
-    assert.equal(off.body.ledger.clock_in_time, "08:00");
-    assert.ok(off.body.flags.includes("not_on_hotel_wifi"));
-    assert.equal(off.body.ledger.gps_flagged, 1);
-    assert.equal(off.body.ledger.review_required, 1);
+    assert.equal(off.status, 403);
+    assert.equal(off.body.error, "NOT_ON_HOTEL_WIFI");
+    assert.equal(await db.first("SELECT clock_in_at FROM attendance_daily_ledger WHERE uid = ?", [b.uid]), null);
     assert.ok(await db.first("SELECT id FROM clock_failures WHERE uid = ? AND reason_code = 'NOT_ON_HOTEL_WIFI'", [b.uid]));
+    const bIn = await punch(b, "in", G108_GEO, hotelIp, "08:00");
+    assert.equal(bIn.status, 200);
 
     const ot = (await call("POST", "/api/ot", b.token, { workDate: g108Day, startTime: "18:00", endTime: "19:00", reason: "x" })).body.ot;
     await db.run("UPDATE ot_requests SET status = 'approved' WHERE id = ?", [ot.id]);
     await punch(b, "out", G108_GEO, hotelIp, "17:00");
     await db.run("UPDATE attendance_daily_ledger SET gps_flagged = 0, review_required = 0 WHERE uid = ?", [b.uid]);
     const otIn = await call("POST", "/api/ot/" + ot.id + "/clock", b.token, { action: "ot_in", geo: G108_GEO }, at(g108Day, "18:00"), { "cf-connecting-ip": "198.51.100.7" });
-    assert.ok(otIn.body.ot.ot_flags_json.includes("not_on_hotel_wifi"));
-    assert.equal((await db.first("SELECT review_required FROM attendance_daily_ledger WHERE uid = ?", [b.uid])).review_required, 1);
+    assert.equal(otIn.status, 403);
+    assert.equal(otIn.body.error, "NOT_ON_HOTEL_WIFI");
+    assert.equal((await db.first("SELECT ot_clock_in_at FROM ot_requests WHERE id = ?", [ot.id])).ot_clock_in_at, null);
 
     await db.run("UPDATE users SET anywhere = 1 WHERE uid = ?", [sup.uid]);
     const exempt = await punch(sup, "out", G108_GEO, "198.51.100.7", "17:00");

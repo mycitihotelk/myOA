@@ -76,6 +76,7 @@ runSuite("staff invite pwa", "node", ["tests/staff-invite-pwa.test.mjs"], repoRo
 runSuite("camera", "node", ["tests/production-photo-capture.test.mjs"], repoRoot);
 runSuite("room photos", "node", ["tests/room-photo-persistence.test.mjs"], repoRoot);
 runSuite("i18n", "node", ["tests/i18n-completeness.test.mjs"], repoRoot);
+runSuite("shift-clock UI and geo", "node", ["--experimental-strip-types", "tests/shift-clock-ui-and-geo.test.mjs"], repoRoot);
 runSuite("manage-shifts UI", "node", ["tests/manage-shifts-ui.test.mjs"], repoRoot);
 runSuite("ot form UI", "node", ["--experimental-strip-types", "tests/ot-form-ui.test.mjs"], repoRoot);
 runSuite("standalone floor top-up", "node", ["tests/floor-topup-standalone.test.mjs"], repoRoot);
