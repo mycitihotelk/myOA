@@ -42,6 +42,7 @@ import {
 import { CLOCK_LEAD_MS, addIsoDays, fmtClock, fmtKlHhmm, fmtKlMs, otShiftConflict, otWindow, regularShiftOn, shiftClockInGate } from "../clockSchedule";
 import { hkEndShiftVisible, isHkAttendantRole } from "../hkShiftWindow";
 import { MyPerformanceCard } from "./ReportsAndAuditScreens";
+import { ManageShiftsPanel, canOpenManageShifts } from "../components/ManageShiftsPanel";
 import { tr, tx } from "../i18nV33";
 import { SHOW_PUBLIC_HOLIDAYS_UI, calendarCodeDisplay, publicHolidayDayLabel, publicHolidayGroupLabel } from "../uiFlags";
 
@@ -2625,6 +2626,8 @@ function RosterView({ sa, setSa, staff, onToast, viewMode = "manager" }: P & { v
   const isHm = isEffectiveHm(staff.role, sa);
   const canPick = !personal && (isHod || isHm || staff.role === "hr" || isAdminLikeRole(staff.role) || staff.role === "supervisor");
   const [selectedId, setSelectedId] = useState(myId);
+  const [manageShiftsOpen, setManageShiftsOpen] = useState(false);
+  const canManageShifts = canOpenManageShifts(staff, sa);
   const targetId = canPick ? selectedId : myId;
   const person = sa.people.find((p) => p.id === targetId) || sa.people.find((p) => p.id === myId);
   const shiftDef = sa.adminCfg.shiftDefs.find((s) => s.code === person?.defaultShiftCode);
@@ -2699,10 +2702,28 @@ function RosterView({ sa, setSa, staff, onToast, viewMode = "manager" }: P & { v
   return (
     <div className="shift-roster-panel">
       <div className="box shift-details-card">
-        <div className="small" style={{ fontWeight: 800, letterSpacing: "0.04em", color: "#1d4ed8" }}>{tx("SHIFT DETAILS")}</div>
-        <div style={{ fontWeight: 800, fontSize: 16, marginTop: 4 }}>{shiftTitle}</div>
-        <div className="small" style={{ marginTop: 2 }}>{tx("Shift times ·")} {shiftTimes}</div>
+        <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+          <div>
+            <div className="small" style={{ fontWeight: 800, letterSpacing: "0.04em", color: "#1d4ed8" }}>{tx("SHIFT DETAILS")}</div>
+            <div style={{ fontWeight: 800, fontSize: 16, marginTop: 4 }}>{shiftTitle}</div>
+            <div className="small" style={{ marginTop: 2 }}>{tx("Shift times ·")} {shiftTimes}</div>
+          </div>
+          {canManageShifts && (
+            <button type="button" className="btn blue sm" data-testid="manage-shifts-btn" onClick={() => setManageShiftsOpen(true)}>{tx("Manage Shifts")}</button>
+          )}
+        </div>
       </div>
+      {manageShiftsOpen && canManageShifts && (
+        <div className="modal-backdrop" data-testid="manage-shifts-modal" role="dialog" aria-modal="true" aria-label={tx("Manage Shifts")} onClick={(e) => { if (e.target === e.currentTarget) setManageShiftsOpen(false); }}>
+          <div className="modal-card" style={{ maxHeight: "90vh", overflowY: "auto", overflowWrap: "anywhere" }} onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+              <strong>{tx("Manage Shifts")}</strong>
+              <button type="button" className="btn grey sm" data-testid="manage-shifts-close" onClick={() => setManageShiftsOpen(false)}>{tx("Close")}</button>
+            </div>
+            <ManageShiftsPanel sa={sa} setSa={setSa} staff={staff} onToast={onToast} />
+          </div>
+        </div>
+      )}
 
       <div className="roster-month-pills" role="group" aria-label={tx("Roster month")}>
         {[prevMonth, calMonth, nextMonth].map((ym, i) => (

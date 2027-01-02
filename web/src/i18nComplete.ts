@@ -2185,6 +2185,7 @@ export const COMPLETE_I18N: Record<string, Record<string, string>> = {
     "Could not create the password reset": "Tidak dapat mencipta tetapan semula kata laluan",
     "Popup blocked. Tap Open WhatsApp to send the invite.": "Tetingkap timbul disekat. Ketik Buka WhatsApp untuk menghantar jemputan.",
     "Enter a valid email address.": "Masukkan alamat e-mel yang sah.",
+    "Manage Shifts": "Urus Syif",
   },
   hi: {
     "% occupancy": "% अधिभोग",
@@ -4409,6 +4410,7 @@ export const COMPLETE_I18N: Record<string, Record<string, string>> = {
     "Could not create the password reset": "पासवर्ड रीसेट नहीं बन सका",
     "Popup blocked. Tap Open WhatsApp to send the invite.": "पॉपअप अवरुद्ध है। आमंत्रण भेजने के लिए व्हाट्सऐप खोलें टैप करें।",
     "Enter a valid email address.": "मान्य ईमेल पता दर्ज करें।",
+    "Manage Shifts": "शिफ्ट प्रबंधित करें",
   },
   ta: {
     "% occupancy": "% வசதி",
@@ -6648,6 +6650,7 @@ export const COMPLETE_I18N: Record<string, Record<string, string>> = {
     "Could not create the password reset": "கடவுச்சொல் மீட்டமைப்பை உருவாக்க முடியவில்லை",
     "Popup blocked. Tap Open WhatsApp to send the invite.": "பாப்அப் தடுக்கப்பட்டது. அழைப்பை அனுப்ப வாட்ஸ்அப்பைத் திற என்பதைத் தட்டவும்.",
     "Enter a valid email address.": "சரியான மின்னஞ்சல் முகவரியை உள்ளிடவும்.",
+    "Manage Shifts": "ஷிப்ட்களை நிர்வகி",
   },
   si: {
     "% occupancy": "% වාඩිලාගැනීම",
@@ -8887,6 +8890,7 @@ export const COMPLETE_I18N: Record<string, Record<string, string>> = {
     "Could not create the password reset": "මුරපද යළි සැකසීම සෑදිය නොහැකි විය",
     "Popup blocked. Tap Open WhatsApp to send the invite.": "උත්පතන අවහිරයි. ආරාධනාව යැවීමට WhatsApp විවෘත කරන්න තට්ටු කරන්න.",
     "Enter a valid email address.": "වලංගු විද්‍යුත් තැපැල් ලිපිනයක් ඇතුළත් කරන්න.",
+    "Manage Shifts": "මාරු කළමනාකරණය කරන්න",
   },
   pa: {
     "% occupancy": "٪ ਕਬਜ਼ਾ",
@@ -11126,6 +11130,7 @@ export const COMPLETE_I18N: Record<string, Record<string, string>> = {
     "Could not create the password reset": "ਪਾਸਵਰਡ ਰੀਸੈੱਟ ਨਹੀਂ ਬਣ ਸਕਿਆ",
     "Popup blocked. Tap Open WhatsApp to send the invite.": "ਪੌਪਅੱਪ ਰੋਕਿਆ ਗਿਆ। ਸੱਦਾ ਭੇਜਣ ਲਈ WhatsApp ਖੋਲ੍ਹੋ ਟੈਪ ਕਰੋ।",
     "Enter a valid email address.": "ਵੈਧ ਈਮੇਲ ਪਤਾ ਦਰਜ ਕਰੋ।",
+    "Manage Shifts": "ਸ਼ਿਫਟਾਂ ਦਾ ਪ੍ਰਬੰਧ ਕਰੋ",
   },
   ne: {
     "% occupancy": "% अधिभोग",
@@ -13365,6 +13370,7 @@ export const COMPLETE_I18N: Record<string, Record<string, string>> = {
     "Could not create the password reset": "पासवर्ड रिसेट बनाउन सकिएन",
     "Popup blocked. Tap Open WhatsApp to send the invite.": "पपअप रोकियो। निमन्त्रणा पठाउन WhatsApp खोल्नुहोस् ट्याप गर्नुहोस्।",
     "Enter a valid email address.": "मान्य इमेल ठेगाना प्रविष्ट गर्नुहोस्।",
+    "Manage Shifts": "शिफ्ट व्यवस्थापन गर्नुहोस्",
   },
   my: {
     "% occupancy": "နေထိုင်မှုရာခိုင်နှုန်း",
@@ -15604,5 +15610,6 @@ export const COMPLETE_I18N: Record<string, Record<string, string>> = {
     "Could not create the password reset": "စကားဝှက် ပြန်သတ်မှတ်မှု မဖန်တီးနိုင်ပါ",
     "Popup blocked. Tap Open WhatsApp to send the invite.": "ပေါ်ပ်အပ် ပိတ်ထားသည်။ ဖိတ်ကြားချက် ပို့ရန် WhatsApp ဖွင့်မည် ကို နှိပ်ပါ။",
     "Enter a valid email address.": "မှန်ကန်သော အီးမေးလ် လိပ်စာ ထည့်ပါ။",
+    "Manage Shifts": "အဆိုင်းများကို စီမံမည်",
   },
 };

@@ -164,13 +164,18 @@ export interface ShiftUpsertInput {
   active?: boolean;
 }
 
+function hodOwnDepartmentOnly(actor: SessionUser): boolean {
+  return canManageRoster(actor) && !seesAllDepartments(actor);
+}
+
 function assertCanManageShiftDepartment(actor: SessionUser, department: Department, existingDepartment?: Department): void {
   if (!canManageRoster(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Not permitted to manage shifts.");
   }
-  if (hasRole(actor, "hod") && !seesAllDepartments(actor)) {
-    if (!canAccessDepartment(actor, department) || (existingDepartment !== undefined && !canAccessDepartment(actor, existingDepartment))) {
-      throw new ApiError(403, "FORBIDDEN_DEPT", "HOD can only create or edit shifts for their own department.");
+  if (hodOwnDepartmentOnly(actor)) {
+    const own = actor.department;
+    if (!own || department !== own || (existingDepartment !== undefined && existingDepartment !== own)) {
+      throw new ApiError(403, "FORBIDDEN", "Department managers can only manage shifts for their own department.");
     }
   }
 }
@@ -272,16 +277,25 @@ export async function deactivateShift(
   assertCanManageShiftDepartment(actor, existing.department, existing.department);
   const nowIso = now.toISOString();
   if (existing.active === 1) {
-    await sql.execute("UPDATE shifts SET active = 0, updated_at = ? WHERE tenant_id = ? AND code = ?", [nowIso, scope.tenantId, code]);
-    await appendAuditLog(db, {
-      actorId: actor.uid,
-      actorRole: actor.role,
-      action: "shift.deactivate",
-      entityType: "shift",
-      entityId: code,
-      details: { department: existing.department },
-      at: nowIso,
-    });
+    const deactivated = await sql.execute(
+      "UPDATE shifts SET active = 0, updated_at = ? WHERE tenant_id = ? AND code = ? AND active = 1",
+      [nowIso, scope.tenantId, code],
+    );
+    if (deactivated.changes < 1) {
+      console.error("shift.deactivate_noop", scope.tenantId, code);
+    } else {
+      await appendAuditLog(db, {
+        actorId: actor.uid,
+        actorRole: actor.role,
+        action: "shift.deactivate",
+        entityType: "shift",
+        entityId: code,
+        details: { department: existing.department },
+        at: nowIso,
+      });
+    }
+  } else {
+    console.error("shift.deactivate_already_inactive", scope.tenantId, code);
   }
   const row = await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]);
   if (!row) throw new Error("Failed to read shift");
@@ -972,6 +986,10 @@ export async function listShiftAffectedStaff(
   const code = String(rawCode ?? "").trim().toUpperCase();
   const shift = code ? await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]) : null;
   if (!shift) throw new ApiError(404, "SHIFT_NOT_FOUND", "Shift not found: " + code);
+  if (actor) {
+    if (!canManageRoster(actor)) throw new ApiError(403, "FORBIDDEN", "Not permitted to manage shifts.");
+    assertCanManageShiftDepartment(actor, shift.department, shift.department);
+  }
   const today = klParts(now).date;
   const users = await sql.query<{ uid: string; staff_code: string | null; name: string; nickname?: string | null; department: string; default_shift_code: string }>(
     `SELECT uid, staff_code, name, nickname, department, default_shift_code FROM users
@@ -1047,6 +1065,9 @@ export async function deactivateShiftWithReassignment(
     targetRow = await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, target]);
     if (!targetRow || targetRow.active !== 1) {
       throw new ApiError(400, "INVALID_REASSIGN_SHIFT", "Replacement shift " + target + " does not exist or is inactive.");
+    }
+    if (hodOwnDepartmentOnly(actor) && targetRow.department !== actor.department) {
+      throw new ApiError(403, "FORBIDDEN", "Department managers can only reassign staff to a shift in their own department.");
     }
   }
   if (info.affectedStaff.length > 0 && !targetRow) {
