@@ -126,11 +126,34 @@ export interface GeoCheckResult {
   failureMessage?: string;
 }
 
-/**
- * Q6 = B: GPS within configured geofence radius (default 120m);
- * failed, missing, mocked, inaccurate, or outside-radius readings are STILL saved
- * AND explicitly flagged (gps_flagged=1, review_required=1) + logged to clock_failures for HOD review.
- */
+function clockInBlocked(action: "in" | "out" | "ot_in" | "ot_out"): boolean {
+  return action === "in" || action === "ot_in";
+}
+
+function clockInFailureMessage(
+  code: string,
+  distanceM: number | null,
+  radiusM: number,
+  accuracyM: number | null,
+): string {
+  if (code === "NOT_ON_HOTEL_WIFI") {
+    return "Clock-in failed — you are not connected to Hotel Staff Wi-Fi. What to do: Connect your phone to Staff Wi-Fi (on iPhone, turn off iCloud Private Relay) and try again.";
+  }
+  if (code === "OUTSIDE_GEOFENCE") {
+    return `Clock-in failed — you are outside the hotel area (${distanceM}m away, limit ${radiusM}m). What to do: Move inside the hotel premises, connect to Staff Wi-Fi, wait a few seconds for GPS to refresh, and try again.`;
+  }
+  if (code === "GPS_REQUIRED") {
+    return "Clock-in failed — your phone's GPS location could not be read. What to do: Turn on Location / GPS, allow location access for MyOA in your browser or phone settings, and try again.";
+  }
+  if (code === "MISSING_GPS_ACCURACY" || code === "BAD_GPS_ACCURACY") {
+    return `Clock-in failed — your GPS signal is too weak (${accuracyM === null ? "unknown" : accuracyM + "m"} accuracy). What to do: Connect to Staff Wi-Fi or step closer to a window/lobby for a clearer GPS signal, then try again.`;
+  }
+  if (code === "FAKE_GPS" || code === "FAKE_GPS_JUMP") {
+    return "Clock-in failed — a mock or fake GPS app was detected on your phone. What to do: Turn off any mock location or VPN/GPS-spoofing app and try again.";
+  }
+  return "Clock-in failed — location verification failed.";
+}
+
 export async function verifyLocationForPunch(
   db: SqlDatabase,
   user: UserRecord,
@@ -159,8 +182,9 @@ export async function verifyLocationForPunch(
   const configuredRadius = await getGeofenceRadiusM(db);
   const radiusM = onWifi ? Math.max(configuredRadius, WIFI_INDOOR_RADIUS_M) : configuredRadius;
   const maxAccuracy = onWifi ? WIFI_MAX_ACCURACY_M : MAX_ACCURACY_M;
+  const blockIn = clockInBlocked(action);
   const logFailure = async (reasonCode: string, reasonMessage: string, distanceM: number | null) => {
-    await sql.execute(
+    const inserted = await sql.execute(
       `INSERT INTO clock_failures
         (id, tenant_id, uid, action, attempted_at, lat, lng, accuracy_m, distance_m, reason_code, reason_message, flags_json)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -179,10 +203,15 @@ export async function verifyLocationForPunch(
         JSON.stringify(flags),
       ],
     );
+    if (inserted.changes !== 1) {
+      console.error("attendance.clock_failure_log_failed", { uid: user.uid, action, reasonCode, changes: inserted.changes });
+      throw new Error("Failed to log clock failure");
+    }
   };
 
   const offWifi = wifiActive && !onWifi;
-  const wifiMessage = "Punch was not made on the Hotel Wi-Fi network; saved and flagged for HOD review.";
+  const wifiFlagMessage = "Punch was not made on the Hotel Wi-Fi network; saved and flagged for HOD review.";
+  const wifiMessage = blockIn ? clockInFailureMessage("NOT_ON_HOTEL_WIFI", null, radiusM, safeGeo.accuracyM ?? null) : wifiFlagMessage;
   if (offWifi) {
     const hasFix = typeof safeGeo.lat === "number" && typeof safeGeo.lng === "number" && Number.isFinite(safeGeo.lat) && Number.isFinite(safeGeo.lng);
     await logFailure("NOT_ON_HOTEL_WIFI", wifiMessage, hasFix ? haversineMetres(safeGeo.lat!, safeGeo.lng!, HOTEL_LAT, HOTEL_LNG) : null);
@@ -195,15 +224,18 @@ export async function verifyLocationForPunch(
     !Number.isFinite(safeGeo.lng)
   ) {
     flags.push("gps_missing", "gps_review_required");
-    await logFailure("GPS_REQUIRED", "GPS coordinates unavailable; saved and flagged for HOD review.", null);
+    const gpsRequiredMessage = blockIn
+      ? clockInFailureMessage("GPS_REQUIRED", null, radiusM, null)
+      : "GPS coordinates unavailable; saved and flagged for HOD review.";
+    await logFailure("GPS_REQUIRED", gpsRequiredMessage, null);
     return {
-      allowed: true,
+      allowed: !blockIn,
       flagged: true,
       distanceM: null,
       accuracyM: null,
       flags,
       failureCode: "GPS_REQUIRED",
-      failureMessage: "GPS coordinates unavailable; saved and flagged for HOD review.",
+      failureMessage: gpsRequiredMessage,
     };
   }
 
@@ -218,20 +250,26 @@ export async function verifyLocationForPunch(
   if (safeGeo.isMocked === true) {
     flags.push("suspected_fake_gps", "mock_provider");
     failureCode = "FAKE_GPS";
-    failureMessage = "Mocked/spoofed GPS location detected; flagged for HOD review.";
+    failureMessage = blockIn
+      ? clockInFailureMessage("FAKE_GPS", distanceM, radiusM, accuracyM)
+      : "Mocked/spoofed GPS location detected; flagged for HOD review.";
   }
 
   if (accuracyM === null) {
     flags.push("missing_gps_accuracy");
     if (!failureCode) {
       failureCode = "MISSING_GPS_ACCURACY";
-      failureMessage = "GPS accuracy reading missing; flagged for HOD review.";
+      failureMessage = blockIn
+        ? clockInFailureMessage("MISSING_GPS_ACCURACY", distanceM, radiusM, accuracyM)
+        : "GPS accuracy reading missing; flagged for HOD review.";
     }
   } else if (accuracyM <= 0 || accuracyM > maxAccuracy) {
     flags.push("suspected_fake_gps", "bad_accuracy");
     if (!failureCode) {
       failureCode = "BAD_GPS_ACCURACY";
-      failureMessage = `GPS accuracy (${accuracyM}m) is outside acceptable bounds; flagged for HOD review.`;
+      failureMessage = blockIn
+        ? clockInFailureMessage("BAD_GPS_ACCURACY", distanceM, radiusM, accuracyM)
+        : `GPS accuracy (${accuracyM}m) is outside acceptable bounds; flagged for HOD review.`;
     }
   }
 
@@ -250,7 +288,9 @@ export async function verifyLocationForPunch(
         flags.push("suspected_fake_gps", "impossible_jump");
         if (!failureCode) {
           failureCode = "FAKE_GPS_JUMP";
-          failureMessage = `Impossible GPS jump detected (${Math.round(speedKmh)} km/h); flagged for HOD review.`;
+          failureMessage = blockIn
+            ? clockInFailureMessage("FAKE_GPS_JUMP", distanceM, radiusM, accuracyM)
+            : `Impossible GPS jump detected (${Math.round(speedKmh)} km/h); flagged for HOD review.`;
         }
       }
     }
@@ -261,20 +301,30 @@ export async function verifyLocationForPunch(
     flags.push("outside_geofence");
     if (!failureCode) {
       failureCode = "OUTSIDE_GEOFENCE";
-      failureMessage = `Outside ${radiusM}m hotel geofence (${distanceM}m away); flagged for HOD review.`;
+      failureMessage = blockIn
+        ? clockInFailureMessage("OUTSIDE_GEOFENCE", distanceM, radiusM, accuracyM)
+        : `Outside ${radiusM}m hotel geofence (${distanceM}m away); flagged for HOD review.`;
     }
   }
 
   if (offWifi && !failureCode) {
     flags.push("gps_review_required");
-    return { allowed: true, flagged: true, distanceM, accuracyM, flags, failureCode: "NOT_ON_HOTEL_WIFI", failureMessage: wifiMessage };
+    return {
+      allowed: !blockIn,
+      flagged: true,
+      distanceM,
+      accuracyM,
+      flags,
+      failureCode: "NOT_ON_HOTEL_WIFI",
+      failureMessage: wifiMessage,
+    };
   }
 
   if (failureCode && failureMessage) {
     if (!flags.includes("gps_review_required")) flags.push("gps_review_required");
     await logFailure(failureCode, failureMessage, distanceM);
     return {
-      allowed: true,
+      allowed: !blockIn,
       flagged: true,
       distanceM,
       accuracyM,
@@ -449,6 +499,10 @@ export async function recordClockPunch(
     }
 
     const geoCheck = await verifyLocationForPunch(db, user, input.action, input.geo, now, input.requestIp ?? null, scope);
+    if (!geoCheck.allowed) {
+      console.info("attendance.clock_in blocked: location verification failed", { uid: actor.uid, code: geoCheck.failureCode || "LOCATION_VERIFICATION_FAILED" });
+      throw new ApiError(403, geoCheck.failureCode || "LOCATION_VERIFICATION_FAILED", geoCheck.failureMessage || "Clock-in failed — location verification failed.");
+    }
 
     const resolved = await resolveEffectiveDay(db, user, today, false, undefined, scope);
     const shift = resolved.shiftCode

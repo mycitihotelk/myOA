@@ -2379,7 +2379,7 @@ export function App(){
                     <span className="group-sub">{clockedIn ? tr(lang, "On Shift") : tr(lang, "Not Clocked In")}</span>
 )}
                 </div>
-                <ClockCard sa={sa} setSa={setSa} staff={staff} onToast={pushToast} online={online} go={go} compact onEndShift={() => setEndWizardOpen(true)} />
+                <ClockCard sa={sa} setSa={setSa} staff={staff} onToast={pushToast} online={online} onEndShift={() => setEndWizardOpen(true)} />
                 {renderTileGrid(group1Attendance)}
               </section>
               )}

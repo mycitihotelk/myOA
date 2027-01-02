@@ -206,7 +206,7 @@ function injectSlotHtml(slotId: string): string {
     throw new Error("MyOA web build is missing. Run the web build first.");
   }
   const html = fs.readFileSync(htmlPath, "utf8");
-  const boot = `<script>window.__MYOA_API_BASE__=${JSON.stringify("/slot/" + slotId)};</script>`;
+  const boot = `<script>window.__MYOA_API_BASE__=${JSON.stringify("/slot/" + slotId)};window.__MYOA_SLOT_HOTEL_GEO__={lat:3.151217,lng:101.696186,accuracyM:10};</script>`;
   if (html.includes("<script src=\"/app.js\">")) {
     return html.replace("<script src=\"/app.js\">", boot + "<script src=\"/app.js\">");
   }
