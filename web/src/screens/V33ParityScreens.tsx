@@ -1,5 +1,5 @@
-import { apiCreatePasswordReset, apiExportBackup } from "../apiClient";
-import React, { useState } from "react";
+import { apiAckAnnouncement, apiCreatePasswordReset, apiDeleteAnnouncement, apiExportBackup, apiGetSettings, apiListClockFailures, apiPostAnnouncement, apiUpdateSetting } from "../apiClient";
+import React, { useEffect, useState } from "react";
 import { apiDeleteHoliday, apiListHolidays, apiSaveHoliday, apiUpdateHoliday, isLiveServerMode } from "../apiClient";
 import { DeptName, StaffProfile, displayName, shownStaffName, nicknameText } from "../types";
 import {
@@ -317,24 +317,71 @@ export function AnnouncementsAndBirthdaysScreen({ sa, setSa, staff, onToast }: P
   const postAnn = () => {
     if (!title.trim() || !body.trim()) return;
     const scopedDept: DeptName | "All" = isFullAnnScope ? annDept : staff.dept;
-    const item = { id: "ann-" + Date.now(), title: title.trim(), body: body.trim(), by: staff.shortLabel, dept: scopedDept, at: new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) + " · " + nowShortTime(), ackBy: [meId] };
-    setSa((p) => ({
-      ...p,
-      announcements: [item, ...p.announcements],
-      auditLogs: [{ id: "aud-" + Date.now(), module: "Attendance", action: "Announcement Posted", detail: item.title + " (" + scopedDept + ")", by: staff.shortLabel, dept: staff.dept, at: nowShortTime() }, ...p.auditLogs],
-    }));
-    setTitle("");
-    setBody("");
-    onToast("Announcement posted to " + (scopedDept === "All" ? "all staff." : scopedDept + "."));
+    const text = title.trim() + ": " + body.trim();
+    void (async () => {
+      let id = "ann-" + Date.now();
+      if (isLiveServerMode()) {
+        try {
+          const audience = scopedDept === "All" ? "all" : scopedDept === "Admin & Finance" ? "Management" : scopedDept;
+          const res = await apiPostAnnouncement({ audience, text });
+          id = String(res.announcement.id || id);
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : "Could not post announcement.");
+          return;
+        }
+      }
+      const item = { id, title: title.trim(), body: body.trim(), by: staff.shortLabel, dept: scopedDept, at: new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) + " · " + nowShortTime(), ackBy: [meId], senderUid: staff.id };
+      setSa((p) => ({
+        ...p,
+        announcements: [item, ...p.announcements],
+        auditLogs: [{ id: "aud-" + Date.now(), module: "Attendance", action: "Announcement Posted", detail: item.title + " (" + scopedDept + ")", by: staff.shortLabel, dept: staff.dept, at: nowShortTime() }, ...p.auditLogs],
+      }));
+      setTitle("");
+      setBody("");
+      onToast("Announcement posted to " + (scopedDept === "All" ? "all staff." : scopedDept + "."));
+    })();
   };
 
   const ackAnn = (id: string) => {
-    setSa((p) => ({
-      ...p,
-      announcements: p.announcements.map((a) => (a.id === id && !a.ackBy.includes(meId) ? { ...a, ackBy: [...a.ackBy, meId] } : a)),
-    }));
-    setOpenAnnId(null); onToast("Marked as read (Got it).");
+    void (async () => {
+      if (isLiveServerMode()) {
+        try {
+          await apiAckAnnouncement(id);
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : "Could not mark announcement as read.");
+          return;
+        }
+      }
+      setSa((p) => ({
+        ...p,
+        announcements: p.announcements.map((a) => (a.id === id && !a.ackBy.includes(meId) ? { ...a, ackBy: [...a.ackBy, meId] } : a)),
+      }));
+      setOpenAnnId(null); onToast("Marked as read (Got it).");
+    })();
   };
+
+  const canDeleteAnn = (a: { senderUid?: string; by: string }) => {
+    if (staff.role === "attendant" || staff.role === "supervisor" || staff.role === "fo" || staff.role === "night_hk") return a.senderUid === staff.id;
+    return staff.role === "hm" || staff.role === "hr" || staff.role === "admin" || staff.role === "superuser" || a.senderUid === staff.id || a.by === staff.shortLabel;
+  };
+
+  const deleteAnn = (id: string) => {
+    void (async () => {
+      if (isLiveServerMode()) {
+        try {
+          await apiDeleteAnnouncement(id);
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : "Could not delete announcement.");
+          return;
+        }
+      }
+      setSa((p) => ({ ...p, announcements: p.announcements.filter((a) => a.id !== id) }));
+      setOpenAnnId(null);
+      onToast("Announcement deleted.");
+    })();
+  };
+
+  const sentAnnouncements = sa.announcements.filter((a) => a.senderUid === staff.id || a.by === staff.shortLabel);
 
   return (
     <div>
@@ -344,6 +391,17 @@ export function AnnouncementsAndBirthdaysScreen({ sa, setSa, staff, onToast }: P
           <span className="pill p-blue">{tx("Showing")} {shownAnnouncements.length} {tx("of")} {visibleAnnouncements.length}</span>
         </div>
         <div className="small" style={{ marginBottom: 8 }}>{tx("Birthday wishes are auto-posted here only on the staff member's actual birthday at 9:00 AM. Tap any announcement to read the full text.")}</div>
+        {canPost && sentAnnouncements.length > 0 && (
+          <div className="box soft" data-testid="announcement-sent-list" style={{ marginBottom: 10 }}>
+            <div className="small" style={{ fontWeight: 700, marginBottom: 4 }}>{tx("Sent")}</div>
+            {sentAnnouncements.map((a) => (
+              <div key={"sent-" + a.id} className="row" style={{ marginBottom: 4 }}>
+                <span className="small">{nicknameText(a.title)}</span>
+                {canDeleteAnn(a) && <button type="button" className="btn grey sm" data-testid={"announcement-delete-" + a.id} onClick={() => deleteAnn(a.id)}>{tx("Delete")}</button>}
+              </div>
+            ))}
+          </div>
+        )}
         {canPost && (
           <div className="box soft" style={{ marginBottom: 10 }}>
             <div className="small" style={{ fontWeight: 700, marginBottom: 4 }}>{tx("Post New Announcement")}</div>
@@ -393,6 +451,7 @@ export function AnnouncementsAndBirthdaysScreen({ sa, setSa, staff, onToast }: P
               ) : (
                 <button className="btn green sm" onClick={() => ackAnn(openAnn.id)}>{tx("Got it")}</button>
               )}
+              {canDeleteAnn(openAnn) && <button type="button" className="btn grey sm" data-testid="announcement-delete" onClick={() => deleteAnn(openAnn.id)}>{tx("Delete")}</button>}
             </div>
           </div>
         </div>
@@ -411,6 +470,54 @@ export function V33AdminOpsPanel({ sa, setSa, staff, onToast }: P) {
   const [pwdStaffId, setPwdStaffId] = useState(sa.people[0]?.id || (isLiveServerMode() ? "" : "att-0007"));
   const [startStaffId, setStartStaffId] = useState(() => (isLiveServerMode() ? "" : "att-0008"));
   const [startDate, setStartDate] = useState("");
+  const hodResetOnly = isDeptHod(staff.role) && staff.role !== "hm" && staff.role !== "hr" && staff.role !== "admin" && staff.role !== "superuser";
+  const resetPeople = sa.people.filter((p) => {
+    if (!hodResetOnly) return true;
+    if (p.dept !== staff.dept) return false;
+    return p.role !== "admin" && p.role !== "superuser" && p.role !== "hm" && p.role !== "hr";
+  });
+
+  useEffect(() => {
+    if (!isLiveServerMode()) {
+      console.error("clock_failures.skip_preview_mode");
+      return;
+    }
+    let cancelled = false;
+    apiListClockFailures().then((res) => {
+      if (cancelled) return;
+      const mapped = (res.failures || []).map((f) => ({
+        id: String(f.id || ""),
+        staffId: String(f.uid || ""),
+        staffName: String(f.staff_nickname || f.staff_name || f.uid || ""),
+        dept: (f.department || undefined) as DeptName | undefined,
+        at: f.attempted_at ? new Date(String(f.attempted_at)).toLocaleString("en-MY", { timeZone: "Asia/Kuala_Lumpur" }) : "",
+        reason: String(f.reason_message || f.reason_code || ""),
+        accuracyM: f.accuracy_m == null ? undefined : Number(f.accuracy_m),
+        action: String(f.action || ""),
+        distanceM: f.distance_m == null ? undefined : Number(f.distance_m),
+      }));
+      setSa((p) => ({ ...p, clockFailures: mapped }));
+    }).catch((err) => {
+      console.error("clock_failures.fetch_failed", err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : "Could not load clock failures.");
+    });
+    apiGetSettings().then(({ settings }) => {
+      if (cancelled) return;
+      setSa((p) => ({
+        ...p,
+        v33Policy: {
+          lateGraceMinutes: Number.isFinite(Number(settings.late_grace_minutes)) ? Number(settings.late_grace_minutes) : p.v33Policy.lateGraceMinutes,
+          overdueMinutes: Number.isFinite(Number(settings.overdue_minutes)) ? Number(settings.overdue_minutes) : p.v33Policy.overdueMinutes,
+          roundOtTo10: typeof settings.round_ot_to_10 === "boolean" ? Boolean(settings.round_ot_to_10) : p.v33Policy.roundOtTo10,
+          warnOver12h: typeof settings.warn_over_12h === "boolean" ? Boolean(settings.warn_over_12h) : p.v33Policy.warnOver12h,
+          warnOver104Ot: typeof settings.warn_over_104_ot === "boolean" ? Boolean(settings.warn_over_104_ot) : p.v33Policy.warnOver104Ot,
+        },
+      }));
+    }).catch((err) => {
+      console.error("policy_settings.fetch_failed", err instanceof Error ? err.message : String(err));
+    });
+    return () => { cancelled = true; };
+  }, []);
 
   const createInvite = () => {
     if (!invName.trim() || !invMobile.trim()) return;
@@ -483,24 +590,6 @@ export function V33AdminOpsPanel({ sa, setSa, staff, onToast }: P) {
       auditLogs: [{ id: "aud-" + Date.now(), module: "Admin", action: "Attendance Start Date Updated", detail: displayName(target) + " starts from " + (startDate || "cleared") + " (prior days marked NS)", by: staff.shortLabel, dept: staff.dept, at: nowShortTime() }, ...p.auditLogs],
     }));
     onToast("Saved Attendance Start Date (" + startDate + ") for " + displayName(target));
-  };
-
-  const logSampleClockFailure = () => {
-    const entry = {
-      id: "cf-" + Date.now(),
-      staffId: staff.id || "self",
-      staffName: displayName(staff),
-      dept: "Housekeeping" as DeptName,
-      at: nowShortTime(),
-      reason: "GPS accuracy 168m exceeded 120m hotel geofence / 150m accuracy threshold",
-      accuracyM: 168,
-    };
-    setSa((p) => ({
-      ...p,
-      clockFailures: [entry, ...p.clockFailures],
-      auditLogs: [{ id: "aud-" + Date.now(), module: "Attendance", action: "Clock Failure Logged", detail: entry.staffName + ": " + entry.reason, by: staff.shortLabel, dept: staff.dept, at: nowShortTime() }, ...p.auditLogs],
-    }));
-    onToast("Recorded GPS clock failure in Clock Failure Log.");
   };
 
   const triggerD1Backup = async () => {
@@ -605,6 +694,24 @@ export function V33AdminOpsPanel({ sa, setSa, staff, onToast }: P) {
             <span>{tx("Warn when monthly OT hours exceed 104h (EA 1955)")}</span>
           </label>
         </div>
+        <button className="btn blue sm" data-testid="save-policy-settings" style={{ marginTop: 8 }} onClick={() => {
+          void (async () => {
+            if (!isLiveServerMode()) {
+              onToast("Policy settings saved.");
+              return;
+            }
+            try {
+              await apiUpdateSetting("late_grace_minutes", sa.v33Policy.lateGraceMinutes);
+              await apiUpdateSetting("overdue_minutes", sa.v33Policy.overdueMinutes);
+              await apiUpdateSetting("round_ot_to_10", sa.v33Policy.roundOtTo10);
+              await apiUpdateSetting("warn_over_12h", sa.v33Policy.warnOver12h);
+              await apiUpdateSetting("warn_over_104_ot", sa.v33Policy.warnOver104Ot);
+              onToast("Policy settings saved.");
+            } catch (err) {
+              onToast(err instanceof Error ? err.message : "Could not save policy settings.");
+            }
+          })();
+        }}>{tx("Save Policy Settings")}</button>
       </div>
 
       {/* Staff Invite Links */}
@@ -643,7 +750,7 @@ export function V33AdminOpsPanel({ sa, setSa, staff, onToast }: P) {
         <h3 className="h3">{tx("Admin Password Reset & Force Change")}</h3>
         <div className="row-start" style={{ gap: 6, flexWrap: "wrap" }}>
           <select className="sel" value={pwdStaffId} onChange={(e) => setPwdStaffId(e.target.value)}>
-            {sa.people.map((b) => (
+            {resetPeople.map((b) => (
               <option key={b.id} value={b.id}>{displayName(b)} ({b.mustChangePassword ? tx("Force Change ON") : tx("Active")})</option>
             ))}
           </select>
@@ -673,15 +780,13 @@ export function V33AdminOpsPanel({ sa, setSa, staff, onToast }: P) {
         <button className="btn outline full" style={{ marginTop: 8 }} onClick={saveStartDate}>{tx("Save Attendance Start Date")}</button>
       </div>
 
-      {/* Clock Failure Log */}
-      <div className="box">
+      <div className="box" data-testid="clock-failure-log">
         <div className="row" style={{ marginBottom: 6 }}>
           <h3 className="h3" style={{ marginBottom: 0 }}>{tx("Clock Failure Log (")}{sa.clockFailures.length})</h3>
-          {!isLiveServerMode() && <button className="btn ghost sm" onClick={logSampleClockFailure}>{tx("Log Test Failure")}</button>}
         </div>
         {sa.clockFailures.map((b) => (
           <div key={b.id} className="box soft small" style={{ marginBottom: 6 }}>
-            <strong>{shownStaffName(b.staffName)}</strong> ({tx(b.dept)}) · {b.at} — {b.reason}
+            <strong>{shownStaffName(b.staffName)}</strong> ({tx(b.dept || "")}) · {b.at} · {b.action || "—"} · {b.distanceM == null ? "—" : b.distanceM + "m"} — {b.reason}
           </div>
         ))}
       </div>

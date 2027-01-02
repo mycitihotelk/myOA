@@ -18,6 +18,7 @@ import {
   listEffectiveRoster,
   listRosters,
   listShiftAffectedStaff,
+  listMonthLocks,
   listShifts,
   lockMonthPeriod,
   publishRoster,
@@ -239,6 +240,10 @@ export function mountWorkforceRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
     const defaultShiftCode = String(pick(raw, "defaultShiftCode", "default_shift_code") ?? "");
     return jsonResponse(request, await updateStaffDefaultShift(db, actor, { uid, defaultShiftCode }, now, scope));
   });
+  app.get("/api/month-locks", async (c) => {
+    const { db, actor, scope, request } = await withActor(c);
+    return jsonResponse(request, { locks: await listMonthLocks(db, actor, scope) });
+  });
   app.post("/api/month-locks", async (c) => {
     const { db, actor, now, scope, request } = await withActor(c);
     const body = await readJsonObject(request) as { periodKey: string };
@@ -246,7 +251,19 @@ export function mountWorkforceRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
   });
   app.delete("/api/month-locks/:periodKey", async (c) => {
     const { db, actor, now, scope, request } = await withActor(c);
-    await unlockMonthPeriod(db, actor, decodeURIComponent(c.req.param("periodKey")), now, scope);
+    const url = new URL(request.url);
+    let reason = url.searchParams.get("reason") ?? "";
+    if (request.headers.get("content-type")?.includes("application/json")) {
+      try {
+        const body = await readJsonObject(request);
+        if (typeof body.reason === "string") reason = body.reason;
+      } catch (err) {
+        console.error("month_lock.unlock_body_unreadable", err instanceof Error ? err.message : String(err));
+      }
+    } else {
+      console.error("month_lock.unlock_no_json_body", c.req.param("periodKey"));
+    }
+    await unlockMonthPeriod(db, actor, decodeURIComponent(c.req.param("periodKey")), reason, now, scope);
     return jsonResponse(request, { ok: true });
   });
 

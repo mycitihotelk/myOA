@@ -12,7 +12,49 @@ import {
   parseKlMs,
   klDateOffset,
 } from "../staffData";
-import { isLiveServerMode } from "../apiClient";
+import { apiCreateUser, apiSaveShift, apiUpdateStaffDefaultShift, apiUpdateUser, isLiveServerMode } from "../apiClient";
+import { roleIdToDefaultAssignableRole, type RoleId } from "../types";
+
+const HEADER_ALIASES: Record<string, string> = {
+  staffid: "staffId",
+  "staff id": "staffId",
+  staffcode: "staffCode",
+  "staff code": "staffCode",
+  "employee code": "staffCode",
+  employeecode: "staffCode",
+  "emp code": "staffCode",
+  empcode: "staffCode",
+  "staff name": "name",
+  "employee name": "name",
+  employeename: "name",
+  defaultshift: "defaultShift",
+  "default shift": "defaultShift",
+  shift: "defaultShift",
+  "shift code": "defaultShift",
+  shiftcode: "defaultShift",
+  birthday: "birthday",
+  dob: "birthday",
+  "date of birth": "birthday",
+};
+
+export function canonicalizeImportHeader(header: string): string {
+  const key = String(header || "").trim();
+  return HEADER_ALIASES[key.toLowerCase()] || key;
+}
+
+export function remapImportTable(headers: string[], rows: Record<string, string>[]): { headers: string[]; rows: Record<string, string>[] } {
+  const mappedHeaders = headers.map(canonicalizeImportHeader);
+  const mappedRows = rows.map((row) => {
+    const next: Record<string, string> = {};
+    headers.forEach((h, idx) => {
+      const canon = mappedHeaders[idx];
+      if (next[canon] == null || next[canon] === "") next[canon] = row[h] ?? "";
+    });
+    if (!next.staffId && next.staffCode) next.staffId = next.staffCode;
+    return next;
+  });
+  return { headers: mappedHeaders, rows: mappedRows };
+}
 import { SHOW_PUBLIC_HOLIDAYS_UI } from "../uiFlags";
 
 export type ImportTemplateKey =
@@ -366,16 +408,31 @@ export function ImportCsvXlsx({ template, sa, setSa, staff, onToast, compact }: 
       return;
     }
     if (parsed.duplicateHeaders?.length) { setHeaderError("Duplicate CSV header column(s) rejected: " + parsed.duplicateHeaders.join(", ")); setChecks([]); return; }
-        const { headers, rows } = parsed;
-    const missing = spec.headers.filter((h) => !headers.includes(h));
-    const unknown = headers.filter((h) => !spec.headers.includes(h));
-    if (missing.length > 0 || unknown.length > 0) {
-      setHeaderError(
-        (missing.length ? "Missing required column(s): " + missing.join(", ") + ". " : "") +
-          (unknown.length ? "Unmapped column(s) rejected: " + unknown.join(", ") + "." : "")
-);
-      setChecks([]);
-      return;
+        const remapped = remapImportTable(parsed.headers, parsed.rows);
+        const headers = remapped.headers;
+        const rows = remapped.rows;
+    const required = template === "default_shifts"
+      ? ["defaultShift"]
+      : spec.headers;
+    const missing = required.filter((h) => !headers.includes(h) && !(template === "default_shifts" && h === "staffId"));
+    const hasStaffKey = headers.includes("staffId") || headers.includes("staffCode") || headers.includes("name");
+    if (missing.length > 0 || (template === "default_shifts" && !hasStaffKey) || (template !== "default_shifts" && spec.headers.filter((h) => !headers.includes(h)).length > 0 && template !== "staff_birthdays")) {
+      const stillMissing = template === "default_shifts"
+        ? [...(hasStaffKey ? [] : ["staffId"]), ...(!headers.includes("defaultShift") ? ["defaultShift"] : [])]
+        : spec.headers.filter((h) => !headers.includes(h));
+      if (stillMissing.length > 0) {
+        setHeaderError("Missing required column(s): " + stillMissing.join(", ") + ".");
+        setChecks([]);
+        return;
+      }
+    }
+    if (template === "staff_birthdays") {
+      const birthMissing = ["birthday"].filter((h) => !headers.includes(h));
+      if (!hasStaffKey || birthMissing.length) {
+        setHeaderError("Missing required column(s): " + [...(!hasStaffKey ? ["staffId"] : []), ...birthMissing].join(", ") + ".");
+        setChecks([]);
+        return;
+      }
     }
     setHeaderError(null);
     const seen = new Set<string>;
@@ -440,16 +497,17 @@ export function ImportCsvXlsx({ template, sa, setSa, staff, onToast, compact }: 
         return { rowNo, summary: r.kind.toUpperCase() + " · " + r.code_or_date + " · " + r.name, valid: true, raw: r };
       }
       if (template === "default_shifts") {
-        const target = sa.people.find((x) => x.id === r.staffId || x.staffCode === r.staffId);
-        if (!target) return { rowNo, summary: r.staffId, valid: false, reason: "Unknown staffId", raw: r };
+        const target = sa.people.find((x) => x.id === r.staffId || x.staffCode === r.staffId || x.staffCode === r.staffCode || x.name === r.name || x.nickname === r.name);
+        if (!target) return { rowNo, summary: r.staffId || r.staffCode || r.name, valid: false, reason: "Unknown staffId", raw: r };
         if (!r.defaultShift) return { rowNo, summary: target.name, valid: false, reason: "Missing defaultShift", raw: r };
-        return { rowNo, summary: (target.nickname || target.name) + " → " + r.defaultShift + (r.shiftPattern ? " (" + r.shiftPattern + ")" : ""), valid: true, raw: r };
+        return { rowNo, summary: (target.nickname || target.name) + " → " + r.defaultShift + (r.shiftPattern ? " (" + r.shiftPattern + ")" : ""), valid: true, raw: { ...r, staffId: target.id } };
       }
       if (template === "staff_birthdays") {
-        const target = sa.people.find((x) => x.id === r.staffId || x.staffCode === r.staffId);
-        if (!target) return { rowNo, summary: r.staffId, valid: false, reason: "Unknown staffId", raw: r };
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(r.birthday || "")) return { rowNo, summary: target.name, valid: false, reason: "Birthday must be YYYY-MM-DD", raw: r };
-        return { rowNo, summary: (target.nickname || target.name) + " birthday → " + r.birthday, valid: true, raw: r };
+        const target = sa.people.find((x) => x.id === r.staffId || x.staffCode === r.staffId || x.staffCode === r.staffCode || x.name === r.name);
+        if (!target) return { rowNo, summary: r.staffId || r.staffCode || r.name, valid: false, reason: "Unknown staffId", raw: r };
+        const birthday = normalizeImportDate(r.birthday || "");
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(birthday) && !/^\d{2}-\d{2}$/.test(r.birthday || "")) return { rowNo, summary: target.name, valid: false, reason: "Birthday must be YYYY-MM-DD", raw: r };
+        return { rowNo, summary: (target.nickname || target.name) + " birthday → " + (birthday || r.birthday), valid: true, raw: { ...r, staffId: target.id, birthday: birthday || r.birthday } };
       }
       // rooms_master
       const fl = Number(r.floor);
@@ -501,9 +559,95 @@ export function ImportCsvXlsx({ template, sa, setSa, staff, onToast, compact }: 
 
   const validRows = checks.filter((c) => c.valid);
 
+  const persistImportedRows = async (): Promise<{ imported: number; skipped: number; errors: number }> => {
+    let imported = 0;
+    let skipped = 0;
+    let errors = 0;
+    if (!isLiveServerMode()) {
+      console.error("import.skip_preview_local_only", template);
+      return { imported: validRows.length, skipped: checks.length - validRows.length, errors: 0 };
+    }
+    for (const row of validRows) {
+      try {
+        if (template === "staff_directory") {
+          const existing = sa.people.find((p) => p.staffCode === row.raw.staffCode);
+          if (existing) {
+            await apiUpdateUser(existing.id, {
+              name: row.raw.name,
+              nickname: row.raw.nickname || null,
+              mobile: row.raw.mobile,
+              anywhere: row.raw.anywhere.toLowerCase() === "true",
+              resignDate: row.raw.resignDate || null,
+              defaultShiftCode: row.raw.defaultShift,
+            });
+          } else {
+            if (!row.raw.mobile) {
+              console.error("import.staff_directory_skip_missing_mobile", row.raw.staffCode);
+              skipped += 1;
+              continue;
+            }
+            await apiCreateUser({
+              staffCode: row.raw.staffCode,
+              name: row.raw.name,
+              mobile: row.raw.mobile,
+              nickname: row.raw.nickname || null,
+              roles: [roleIdToDefaultAssignableRole((row.raw.role || "staff") as RoleId | "other")],
+              department: idToDept(row.raw.departmentId) === "Housekeeping" ? "Housekeeping" : idToDept(row.raw.departmentId) === "Front Office" ? "Front Office" : idToDept(row.raw.departmentId) === "Maintenance" ? "Maintenance" : "Management",
+              anywhere: row.raw.anywhere.toLowerCase() === "true",
+            });
+          }
+          imported += 1;
+        } else if (template === "shifts_holidays" && row.raw.kind === "shift") {
+          await apiSaveShift({
+            code: row.raw.code_or_date,
+            name: row.raw.name,
+            department: staff.dept === "Front Office" ? "Front Office" : staff.dept === "Maintenance" ? "Maintenance" : "Housekeeping",
+            startTime: row.raw.start_or_state || "08:00",
+            endTime: row.raw.end_or_ph || "17:00",
+            breakMinutes: 60,
+            overnight: (row.raw.end_or_ph || "") < (row.raw.start_or_state || ""),
+          });
+          imported += 1;
+        } else if (template === "default_shifts") {
+          const person = sa.people.find((p) => p.id === row.raw.staffId);
+          if (!person) {
+            console.error("import.default_shift_skip_unknown", row.raw.staffId);
+            skipped += 1;
+            continue;
+          }
+          const defs = sa.adminCfg.shiftDefs;
+          const label = row.raw.defaultShift;
+          const match = defs.find((d) => d.code.toLowerCase() === label.toLowerCase() || (d.code + " " + d.start + "–" + d.end).toLowerCase() === label.toLowerCase() || label.toLowerCase().includes(d.code.toLowerCase()));
+          const code = match?.code || label.trim().toUpperCase();
+          await apiUpdateStaffDefaultShift({ uid: person.id, defaultShiftCode: code });
+          imported += 1;
+        } else if (template === "staff_birthdays") {
+          await apiUpdateUser(row.raw.staffId, { birthdayMmdd: row.raw.birthday });
+          imported += 1;
+        } else {
+          console.error("import.persist_unsupported_template", template, row.rowNo);
+          skipped += 1;
+        }
+      } catch (err) {
+        errors += 1;
+        console.error("import.row_failed", template, row.rowNo, err instanceof Error ? err.message : String(err));
+      }
+    }
+    return { imported, skipped: skipped + (checks.length - validRows.length), errors };
+  };
+
   const commitImport = () => {
     if (validRows.length === 0) return;
+    void persistImportedRows().then((counts) => {
+      if (counts.errors > 0 && counts.imported === 0) {
+        onToast("Import failed: " + counts.errors + " error(s), " + counts.skipped + " skipped.");
+        return;
+      }
     const t = nowShortTime();
+    if (isLiveServerMode() && counts.imported === 0) {
+      onToast("Imported 0, skipped " + counts.skipped + ", errors " + counts.errors + ".");
+      return;
+    }
     setSa((prev) => {
       let next = { ...prev };
       const logs = [...prev.auditLogs];
@@ -679,10 +823,11 @@ export function ImportCsvXlsx({ template, sa, setSa, staff, onToast, compact }: 
       next.auditLogs = logs;
       return next;
     });
-    onToast("Committed " + validRows.length + " validated row(s) for " + spec.label + " + wrote per-row Audit Log");
+    onToast("Imported " + counts.imported + ", skipped " + counts.skipped + ", errors " + counts.errors + ".");
     setChecks([]);
     setFileName("");
     if (fileRef.current) fileRef.current.value = "";
+    });
   };
 
   return (

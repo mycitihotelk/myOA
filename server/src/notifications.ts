@@ -289,25 +289,68 @@ export async function acknowledgeAnnouncement(db: SqlDatabase, actor: SessionUse
   return { acknowledged: true };
 }
 
-/**
- * Post 9:00 AM MYT birthday announcement once per day for active staff whose birthday_mmdd matches today.
- */
+export async function deleteAnnouncement(
+  db: SqlDatabase,
+  actor: SessionUser,
+  announcementId: string,
+  now = new Date(),
+) {
+  const row = await db.first<{ id: string; sender_uid: string | null; closed: number }>(
+    "SELECT id, sender_uid, closed FROM announcements WHERE id = ?",
+    [announcementId],
+  );
+  if (!row || row.closed === 1) throw new ApiError(404, "ANNOUNCEMENT_NOT_FOUND", "Announcement not found.");
+  const privileged = isAdminLike(actor) || hasRole(actor, "hm") || hasRole(actor, "hr");
+  const isAuthor = Boolean(row.sender_uid && row.sender_uid === actor.uid);
+  if (!privileged && !isAuthor) {
+    throw new ApiError(403, "FORBIDDEN", "Only HM, HR, Admin, Superuser, or the original author can delete an announcement.");
+  }
+  const closed = await db.run("UPDATE announcements SET closed = 1 WHERE id = ? AND closed = 0", [announcementId]);
+  if (closed.changes < 1) {
+    console.error("announcement.delete_noop", announcementId);
+    throw new ApiError(404, "ANNOUNCEMENT_NOT_FOUND", "Announcement not found.");
+  }
+  await appendAuditLog(db, {
+    actorId: actor.uid,
+    actorRole: actor.role,
+    action: "announcement.delete",
+    entityType: "announcement",
+    entityId: announcementId,
+    at: now.toISOString(),
+  });
+  return { deleted: true, id: announcementId };
+}
+
 export async function postDailyBirthdayAnnouncements(db: SqlDatabase, now = new Date()): Promise<{ posted: number }> {
   const kl = klParts(now);
-  if (kl.hour < 9) return { posted: 0 };
+  if (kl.hour < 9) {
+    console.error("birthday.skip_before_9am", kl.date, kl.hour);
+    return { posted: 0 };
+  }
+  const settings = await getSettings(db);
+  if (settings.birthday_announcements_enabled === false) {
+    console.error("birthday.skip_disabled", kl.date);
+    return { posted: 0 };
+  }
 
   const already = await db.first<{ id: string }>(
     "SELECT id FROM announcements WHERE kind = 'birthday' AND event_date = ?",
     [kl.date],
   );
-  if (already) return { posted: 0 };
+  if (already) {
+    console.error("birthday.skip_already_posted", kl.date, already.id);
+    return { posted: 0 };
+  }
 
   const users = await db.all<UserRecord>(
     "SELECT * FROM users WHERE active = 1 AND birthday_mmdd = ?",
     [kl.mmdd],
   );
   const staffCelebrants = users.filter((u) => !isNonStaff(u.role) && (!u.resign_date || kl.date <= u.resign_date));
-  if (staffCelebrants.length === 0) return { posted: 0 };
+  if (staffCelebrants.length === 0) {
+    console.error("birthday.skip_none_today", kl.date, kl.mmdd);
+    return { posted: 0 };
+  }
 
   const names = staffCelebrants.map((u) => preferredStaffName(u)).join(", ");
   const text = `Happy Birthday to ${names}! Wishing you a wonderful day from all of us at MyCiti Hotel KL!`;
@@ -334,6 +377,11 @@ export async function getSettings(db: SqlDatabase): Promise<Record<string, unkno
     salary_cutoff: { ...DEFAULT_SALARY_CUTOFF },
     ot_cutoff: { ...DEFAULT_OT_CUTOFF },
     hod_away_uids: [],
+    overdue_minutes: 30,
+    round_ot_to_10: false,
+    warn_over_12h: true,
+    warn_over_104_ot: true,
+    birthday_announcements_enabled: true,
   };
   for (const r of rows) {
     try {
@@ -439,6 +487,23 @@ export async function updateSetting(
     case "fixture_inventory": {
       if (!value || typeof value !== "object" || Array.isArray(value)) {
         throw new ApiError(400, "INVALID_SETTING", `${key} must be a JSON object.`);
+      }
+      break;
+    }
+    case "overdue_minutes": {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 5 || n > 240) {
+        throw new ApiError(400, "INVALID_SETTING", "overdue_minutes must be an integer between 5 and 240.");
+      }
+      value = n;
+      break;
+    }
+    case "round_ot_to_10":
+    case "warn_over_12h":
+    case "warn_over_104_ot":
+    case "birthday_announcements_enabled": {
+      if (typeof value !== "boolean") {
+        throw new ApiError(400, "INVALID_SETTING", `${key} must be a boolean.`);
       }
       break;
     }

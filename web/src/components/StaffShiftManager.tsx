@@ -59,6 +59,11 @@ function weekdayLabel(date: string): string {
   return DOW[dow] || "";
 }
 
+function monthLabel(yearMonth: string): string {
+  const d = new Date(yearMonth + "-01T00:00:00Z");
+  return tx(d.toLocaleString("en-MY", { month: "long", timeZone: "UTC" })) + " " + d.getUTCFullYear();
+}
+
 function extractShiftCode(shift: string, fallback: string): string {
   const raw = String(shift || "").trim();
   if (!raw) return fallback;
@@ -79,11 +84,8 @@ function cellCode(person: AttPerson, day: RosterDay | undefined, shiftDefs: Staf
   return extractShiftCode(day.shift, person.defaultShiftCode || "");
 }
 
-function pillClass(code: string): string {
-  if (code === "Off" || code === "R" || code === "NS") return "pill p-grey";
-  if (code === "AL" || code === "MC" || code === "LV" || code === "EL") return "pill p-amber";
-  if (code === "PH") return "pill p-violet";
-  return "pill p-blue";
+function isOffCode(code: string): boolean {
+  return code === "Off" || code === "R" || code === "NS" || code === "AL" || code === "MC" || code === "LV" || code === "EL" || code === "PH";
 }
 
 function rosterLabel(date: string): string {
@@ -131,6 +133,7 @@ export function StaffShiftManager({ sa, setSa, staff, onToast }: P) {
   const lockedDept = lockedShiftDepartment(staff);
   const [yearMonth, setYearMonth] = useState(hotelToday.slice(0, 7));
   const [deptFilter, setDeptFilter] = useState(seesAll ? "All" : lockedDept || staff.dept);
+  const [selectedId, setSelectedId] = useState("");
   const [manageShiftsOpen, setManageShiftsOpen] = useState(false);
   const [target, setTarget] = useState<CellTarget | null>(null);
   const [picked, setPicked] = useState("");
@@ -139,6 +142,8 @@ export function StaffShiftManager({ sa, setSa, staff, onToast }: P) {
   const [loadErr, setLoadErr] = useState("");
   const dates = useMemo(() => monthDates(yearMonth), [yearMonth]);
   const canManageShifts = canOpenManageShifts(staff, sa);
+  const prevMonth = shiftMonth(yearMonth, -1);
+  const nextMonth = shiftMonth(yearMonth, 1);
 
   useEffect(() => {
     if (!live) return;
@@ -180,6 +185,13 @@ export function StaffShiftManager({ sa, setSa, staff, onToast }: P) {
     if (deptFilter === "Management" || deptFilter === "Admin & Finance") return p.dept === "Admin & Finance";
     return p.dept === deptFilter;
   });
+
+  const selected = people.find((p) => p.id === selectedId) || people[0] || null;
+
+  useEffect(() => {
+    if (selected && selected.id !== selectedId) setSelectedId(selected.id);
+    if (!selected && selectedId) setSelectedId("");
+  }, [selected, selectedId]);
 
   const shiftsFor = (person: AttPerson) => sa.adminCfg.shiftDefs.filter((s) => s.dept === person.dept);
 
@@ -243,6 +255,10 @@ export function StaffShiftManager({ sa, setSa, staff, onToast }: P) {
     }
   };
 
+  const firstDow = dates[0] ? (new Date(dates[0] + "T00:00:00+08:00").getDay() + 6) % 7 : 0;
+  const selectedDays = selected ? (sa.roster[selected.id] || sa.roster[selected.uid || ""] || []) : [];
+  const byDate = new Map(selectedDays.map((d) => [d.date, d]));
+
   return (
     <div className="staff-shift-manager" data-testid="staff-shift-manager">
       <div className="box soft row" style={{ flexWrap: "wrap", gap: 8 }}>
@@ -256,11 +272,6 @@ export function StaffShiftManager({ sa, setSa, staff, onToast }: P) {
       </div>
 
       <div className="row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
-        <div className="row-start" style={{ gap: 6 }}>
-          <button type="button" className="btn grey sm" data-testid="staff-shift-prev" onClick={() => setYearMonth((ym) => shiftMonth(ym, -1))}>{tx("Prev")}</button>
-          <strong data-testid="staff-shift-month">{yearMonth}</strong>
-          <button type="button" className="btn grey sm" data-testid="staff-shift-next" onClick={() => setYearMonth((ym) => shiftMonth(ym, 1))}>{tx("Next")}</button>
-        </div>
         {seesAll ? (
           <select className="sel" data-testid="staff-shift-dept" value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)} aria-label={tx("Department")}>
             <option value="All">{tx("All")}</option>
@@ -269,51 +280,81 @@ export function StaffShiftManager({ sa, setSa, staff, onToast }: P) {
         ) : (
           <span className="pill p-blue" data-testid="staff-shift-dept-locked">{tx(lockedDept || staff.dept)}</span>
         )}
+        <select
+          className="sel"
+          data-testid="staff-shift-person"
+          value={selected?.id || ""}
+          onChange={(e) => setSelectedId(e.target.value)}
+          aria-label={tx("Select staff")}
+          style={{ minWidth: 160, maxWidth: "100%" }}
+        >
+          {people.map((p) => (
+            <option key={p.id} value={p.id}>{displayName(p)}</option>
+          ))}
+        </select>
+      </div>
+
+      <div className="row-start" data-testid="staff-shift-pills" style={{ flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+        {people.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            className={"btn sm " + (selected?.id === p.id ? "blue" : "grey")}
+            data-testid={"staff-shift-pill-" + p.id}
+            onClick={() => setSelectedId(p.id)}
+            style={{ whiteSpace: "nowrap" }}
+          >
+            {displayName(p)}
+          </button>
+        ))}
+      </div>
+
+      <div className="roster-month-pills" role="group" aria-label={tx("Roster month")}>
+        <button type="button" className="btn grey sm" data-testid="staff-shift-prev" onClick={() => setYearMonth((ym) => shiftMonth(ym, -1))}>{tx("Prev")}</button>
+        {[prevMonth, yearMonth, nextMonth].map((ym, i) => (
+          <button key={ym} type="button" className={"month-pill" + (ym === yearMonth ? " active" : "")} aria-pressed={ym === yearMonth} data-testid={"staff-shift-month-" + i} onClick={() => setYearMonth(ym)}>
+            {monthLabel(ym)}
+          </button>
+        ))}
+        <button type="button" className="btn grey sm" data-testid="staff-shift-next" onClick={() => setYearMonth((ym) => shiftMonth(ym, 1))}>{tx("Next")}</button>
+        <strong data-testid="staff-shift-month">{yearMonth}</strong>
       </div>
 
       {loadErr ? (
         <div className="box red small">{loadErr}</div>
+      ) : !selected ? (
+        <div className="box soft small">{tx("Select staff")}</div>
       ) : (
-        <div className="tbl-wrap box" data-testid="staff-shift-grid">
-          <table className="tbl staff-shift-grid">
-            <thead>
-              <tr>
-                <th className="staff-shift-name">{tx("Staff")}</th>
-                {dates.map((date) => (
-                  <th key={date}>
-                    <div>{Number(date.slice(8, 10))}</div>
-                    <div className="small">{tx(weekdayLabel(date))}</div>
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {people.map((person) => {
-                const days = sa.roster[person.id] || sa.roster[person.uid || ""] || [];
-                const byDate = new Map(days.map((d) => [d.date, d]));
-                return (
-                  <tr key={person.id}>
-                    <td className="staff-shift-name">{displayName(person)}</td>
-                    {dates.map((date) => {
-                      const code = cellCode(person, byDate.get(date), sa.adminCfg.shiftDefs);
-                      return (
-                        <td key={date}>
-                          <button
-                            type="button"
-                            className={pillClass(code)}
-                            data-testid={"staff-shift-cell-" + person.id + "-" + date}
-                            onClick={() => openCell(person, date)}
-                          >
-                            {code || "—"}
-                          </button>
-                        </td>
-                      );
-                    })}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        <div className="box duty-calendar" data-testid="staff-shift-grid">
+          <div className="duty-cal-grid" role="grid" aria-label={monthLabel(yearMonth) + " " + tx("duty calendar")}>
+            {[tx("Mon"), tx("Tue"), tx("Wed"), tx("Thu"), tx("Fri"), tx("Sat"), tx("Sun")].map((d) => (
+              <div key={d} className="duty-cal-dow">{d}</div>
+            ))}
+            {Array.from({ length: firstDow }, (_, i) => (
+              <div key={"empty-" + i} className="duty-cal-day empty" />
+            ))}
+            {dates.map((date) => {
+              const code = cellCode(selected, byDate.get(date), sa.adminCfg.shiftDefs);
+              const onDuty = !isOffCode(code);
+              return (
+                <button
+                  key={date}
+                  type="button"
+                  className={"duty-cal-day " + (onDuty ? "on-duty" : "off-day")}
+                  data-duty={onDuty ? "on" : "off"}
+                  data-testid={"staff-shift-cell-" + selected.id + "-" + date}
+                  onClick={() => openCell(selected, date)}
+                >
+                  <span>{Number(date.slice(8, 10))}</span>
+                  <small className="duty-cal-time">{code || "—"}</small>
+                </button>
+              );
+            })}
+          </div>
+          <div className="duty-legend">
+            <span><i className="duty-swatch on-duty" /> {tx("On Duty")}</span>
+            <span><i className="duty-swatch off-day" /> {tx("Off Day")}</span>
+          </div>
         </div>
       )}
 

@@ -99,6 +99,8 @@ export interface SessionUser {
   active: boolean;
   mustChangePassword: boolean;
   anywhere: boolean;
+  birthdayMmdd?: string | null;
+  defaultShiftCode?: string;
   impersonatorUid?: string | null;
   alEntitlement?: number;
   alCarryForward?: number | null;

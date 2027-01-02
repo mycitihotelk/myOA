@@ -499,7 +499,7 @@ export function App(){
         departmentId: deptId,
         shift: "DAY 09:00–18:00",
         defaultShift: "DAY 09:00–18:00",
-        defaultShiftCode: "DAY",
+        defaultShiftCode: su.defaultShiftCode || "DAY",
         shiftType: "day" as const,
         anywhere: su.anywhere,
         canClaimOt: su.canClaimOt !== false,
@@ -517,6 +517,9 @@ export function App(){
         alCarryForwardConfirmed: su.alCarryForwardConfirmed,
         gender: su.gender,
         attendanceStartsFrom: su.attendanceStartsFrom || undefined,
+        birthday: su.birthdayMmdd || undefined,
+        gpsFlagged: false,
+        reviewRequired: false,
         mcEntitlement: su.mcEntitlement,
         hospEntitlement: su.hospEntitlement,
         maternityEntitlement: su.maternityEntitlement,
@@ -556,6 +559,24 @@ export function App(){
           person.shift = person.defaultShift;
           (person as { shiftType?: "day" | "night" }).shiftType = day.shiftEnd! < day.shiftStart! ? "night" : "day";
         }
+      }
+    }
+    const monthlyLedgers = monthlyRes.status === "fulfilled" && Array.isArray(monthlyRes.value.ledgers) ? monthlyRes.value.ledgers : [];
+    for (const person of hydratedPeople) {
+      const todayLedger = monthlyLedgers.find((r) => String(r.uid || "") === person.id && String(r.work_date || "") === todayWorkDate)
+        || (person.id === user.uid && ledger ? ledger as unknown as Record<string, unknown> : null);
+      if (!todayLedger) {
+        person.gpsFlagged = false;
+        person.reviewRequired = false;
+        continue;
+      }
+      person.gpsFlagged = Number(todayLedger.gps_flagged || 0) === 1 || todayLedger.gpsFlagged === true;
+      person.reviewRequired = Number(todayLedger.review_required || 0) === 1 || todayLedger.reviewRequired === true;
+      if (todayLedger.clock_in_time) {
+        person.clockIn = String(todayLedger.clock_in_time);
+        person.clockOut = todayLedger.clock_out_time ? String(todayLedger.clock_out_time) : person.clockOut;
+        person.lateMin = Number(todayLedger.late_minutes || 0);
+        person.status = person.lateMin > 0 ? "Late" : "Present";
       }
     }
     const liveHolidays = holidaysRes.status === "fulfilled" && Array.isArray(holidaysRes.value.holidays) ? holidaysRes.value.holidays : null;
@@ -610,6 +631,14 @@ export function App(){
       myLeaveSplit: mySplit,
       laborLawLeave: settingsObj["labor_law_leave_entitlements"] as StaffAppState["laborLawLeave"] | undefined,
       hodAwayUids: Array.isArray(settingsObj["hod_away_uids"]) ? (settingsObj["hod_away_uids"] as unknown[]).map(String) : [],
+      birthdayAnnouncementsEnabled: settingsObj["birthday_announcements_enabled"] !== false,
+      v33Policy: {
+        lateGraceMinutes: Number.isFinite(Number(settingsObj["late_grace_minutes"])) ? Number(settingsObj["late_grace_minutes"]) : prev.v33Policy.lateGraceMinutes,
+        overdueMinutes: Number.isFinite(Number(settingsObj["overdue_minutes"])) ? Number(settingsObj["overdue_minutes"]) : prev.v33Policy.overdueMinutes,
+        roundOtTo10: typeof settingsObj["round_ot_to_10"] === "boolean" ? Boolean(settingsObj["round_ot_to_10"]) : prev.v33Policy.roundOtTo10,
+        warnOver12h: typeof settingsObj["warn_over_12h"] === "boolean" ? Boolean(settingsObj["warn_over_12h"]) : prev.v33Policy.warnOver12h,
+        warnOver104Ot: typeof settingsObj["warn_over_104_ot"] === "boolean" ? Boolean(settingsObj["warn_over_104_ot"]) : prev.v33Policy.warnOver104Ot,
+      },
       dailyLedger: (() => {
         const out: StaffAppState["dailyLedger"] = [];
         const monthlyObj = monthlyRes.status === "fulfilled" ? monthlyRes.value : null;
@@ -785,6 +814,7 @@ export function App(){
         dept: (a.audience === "all" ? "All" : mapServerDeptToDeptName(a.audience as ServerUser["department"])) as StaffAppState["announcements"][number]["dept"],
         at: String(a.created_at || ""),
         ackBy: [],
+        senderUid: a.sender_uid ? String(a.sender_uid) : undefined,
       })),
       adminCfg: {
         ...prev.adminCfg,
@@ -2356,6 +2386,16 @@ export function App(){
 
         {/* Main Content */}
         <main className="app-main">
+          {screen === "home" && hub === "personal" && sa.birthdayAnnouncementsEnabled !== false && (() => {
+            const todayMmdd = klDateOffset(0).slice(5);
+            const celebrants = sa.people.filter((p) => p.active !== false && String(p.birthday || "").slice(-5) === todayMmdd);
+            if (celebrants.length === 0) return null;
+            return (
+              <div className="box soft" data-testid="home-birthday-line" style={{ marginBottom: 8 }}>
+                <span className="small">{tx("Today's birthdays")}: {celebrants.map((p) => displayName(p)).join(", ")}</span>
+              </div>
+            );
+          })()}
           {screen === "home" && hub === "personal" && (
             <div className="quick-top-row" data-testid="quick-top-row">
               <button className={"quick-tile announce-tile" + (canSeeGuestRequests ? "" : " announce-tile-full")} data-testid="staff-announcement-tile" onClick={ () => go("announcements")}>

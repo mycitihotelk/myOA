@@ -108,7 +108,26 @@ export function toSessionUser(row: UserRecord): SessionUser {
     active: row.active === 1,
     mustChangePassword: row.must_change_password === 1,
     anywhere: row.anywhere === 1 || isAdminLike({ role: row.role, roles }),
+    birthdayMmdd: row.birthday_mmdd,
+    defaultShiftCode: row.default_shift_code || "",
   };
+}
+
+export function normalizeBirthdayMmdd(raw: string | null | undefined): string | null {
+  if (raw === undefined || raw === null) return null;
+  const text = String(raw).trim();
+  if (!text) return null;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  const mmdd = iso ? iso[2] + "-" + iso[3] : text;
+  if (!/^\d{2}-\d{2}$/.test(mmdd)) {
+    throw new ApiError(400, "INVALID_BIRTHDAY", "Birthday must be MM-DD or YYYY-MM-DD.");
+  }
+  const month = Number(mmdd.slice(0, 2));
+  const day = Number(mmdd.slice(3, 5));
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    throw new ApiError(400, "INVALID_BIRTHDAY", "Birthday must be a valid MM-DD.");
+  }
+  return mmdd;
 }
 
 function isAccountBlockedByResign(row: UserRecord, nowDate: string): boolean {
@@ -598,7 +617,7 @@ export async function createUserProfile(
       input.pattern ?? "WWWWWRO",
       input.attendanceStartsFrom ?? null,
       input.resignDate ?? null,
-      input.birthdayMmdd ?? null,
+      normalizeBirthdayMmdd(input.birthdayMmdd ?? null),
       alEntitlement,
       input.mcEntitlement ?? 14,
       input.hospEntitlement ?? 60,
@@ -832,7 +851,7 @@ export async function updateUserRoleOrStatus(
       patch.attendanceStartsFrom !== undefined ? patch.attendanceStartsFrom : existing.attendance_starts_from,
       patch.anywhere !== undefined ? (patch.anywhere ? 1 : 0) : existing.anywhere,
       patch.defaultShiftCode !== undefined ? patch.defaultShiftCode : existing.default_shift_code,
-      patch.birthdayMmdd !== undefined ? patch.birthdayMmdd : existing.birthday_mmdd,
+      patch.birthdayMmdd !== undefined ? normalizeBirthdayMmdd(patch.birthdayMmdd) : existing.birthday_mmdd,
       patch.nickname !== undefined ? String(patch.nickname ?? "").replace(/\s+/g, " ").trim().slice(0, 40) : String(existing.nickname ?? ""),
       typeof patch.name === "string" && patch.name.trim() ? patch.name.trim() : existing.name,
       nextMc,
@@ -1111,15 +1130,24 @@ export async function createPasswordReset(
   targetUid: string,
   now = new Date(),
 ): Promise<{ resetId: string; token: string | null; deliveredToOwner: boolean; expiresAt: string }> {
-  if (!isAdminLike(actor) && !hasRole(actor, "hr")) {
-    throw new ApiError(403, "FORBIDDEN", "Only Admin, Superuser, or HR can issue password resets.");
+  const actorIsHod = hasRole(actor, "hod") && !isAdminLike(actor) && !hasRole(actor, "hr") && !hasRole(actor, "hm");
+  if (!isAdminLike(actor) && !hasRole(actor, "hr") && !actorIsHod) {
+    throw new ApiError(403, "FORBIDDEN", "Only Admin, Superuser, HR, or a department manager can issue password resets.");
   }
   const person = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [targetUid]);
   if (!person) throw new ApiError(404, "USER_NOT_FOUND", "User not found.");
-  // M001 (Option B): Check highest role across primary + roles_json.
-  // HR cannot reset Admin or Superuser; Admin CAN initiate Superuser recovery, but token is delivered only to owner.
   const targetHighest = highestUserRole({ role: person.role, roles: parseUserRoles(person) });
   const actorHighest = highestUserRole(actor);
+  if (actorIsHod) {
+    const blockedTarget = targetHighest === "admin" || targetHighest === "superuser" || targetHighest === "hm" || targetHighest === "hr"
+      || hasRole({ role: person.role, roles: parseUserRoles(person) }, "admin")
+      || hasRole({ role: person.role, roles: parseUserRoles(person) }, "superuser")
+      || hasRole({ role: person.role, roles: parseUserRoles(person) }, "hm")
+      || hasRole({ role: person.role, roles: parseUserRoles(person) }, "hr");
+    if (blockedTarget || person.department !== actor.department) {
+      throw new ApiError(403, "FORBIDDEN", "Department managers can only issue password resets for staff in their own department.");
+    }
+  }
   if ((targetHighest === "superuser" || targetHighest === "admin") && !isAdminLike(actor)) {
     throw new ApiError(403, "FORBIDDEN", "Only Admin or Superuser can issue a password reset for Admin/Superuser accounts.");
   }

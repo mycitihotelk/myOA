@@ -39,6 +39,8 @@ export interface ServerUser {
   compassionateEntitlement?: number;
   marriageEntitlement?: number;
   attendanceStartsFrom?: string | null;
+  birthdayMmdd?: string | null;
+  defaultShiftCode?: string;
 }
 
 export interface ServerMaintItem {
@@ -244,6 +246,8 @@ export async function apiUpdateUser(
     gender?: string;
     attendanceStartsFrom?: string | null;
     alCarryForward?: number | null;
+    birthdayMmdd?: string | null;
+    defaultShiftCode?: string;
   }
 ): Promise<{ user: ServerUser }> {
   return apiReq<{ user: ServerUser }>("/api/users/" + encodeURIComponent(uid), {
@@ -953,8 +957,12 @@ export async function apiMonthLock(periodKey: string, note = ""): Promise<{ lock
   return apiReq("/api/month-locks", { method: "POST", body: { periodKey, note } });
 }
 
-export async function apiMonthUnlock(periodKey: string): Promise<{ unlocked: boolean }> {
-  return apiReq("/api/month-locks/" + encodeURIComponent(periodKey), { method: "DELETE" });
+export async function apiMonthUnlock(periodKey: string, reason: string): Promise<{ unlocked: boolean; ok?: boolean }> {
+  return apiReq("/api/month-locks/" + encodeURIComponent(periodKey), { method: "DELETE", body: { reason } });
+}
+
+export async function apiListMonthLocks(): Promise<{ locks: Array<{ periodKey: string; cycleStart: string; cycleEnd: string; lockedBy: string; lockedAt: string }> }> {
+  return apiReq("/api/month-locks");
 }
 
 export async function apiGetMonthlyReport(period: string): Promise<{ yearMonth: string; rows?: Record<string, unknown>[]; locked?: boolean; periodKey?: string; ledgers?: Record<string, unknown>[]; fromDate?: string; toDate?: string }> {
@@ -965,12 +973,29 @@ export async function apiGetRegisterReport(uid: string, period: string): Promise
   return apiReq("/api/reports/register/" + encodeURIComponent(uid) + "?period=" + encodeURIComponent(period));
 }
 
-export async function apiBulkAssignRoster(input: { uids: string[]; dates: string[]; shiftCode: string; kind?: string }): Promise<{ updated: number }> {
+export async function apiBulkAssignRoster(input: { uids: string[]; yearMonth: string; dates: string[]; dayType: "W" | "R" | "PH"; shiftCode?: string }): Promise<{ updatedCount: number }> {
   return apiReq("/api/rosters/bulk-assign", { method: "POST", body: input });
 }
 
-export async function apiCopyLastWeekRoster(input: { uids: string[]; targetWeekStart: string }): Promise<{ copied: number }> {
+export async function apiCopyLastWeekRoster(input: { uids: string[]; targetWeekStart: string }): Promise<{ copiedStaff: number }> {
   return apiReq("/api/rosters/copy-last-week", { method: "POST", body: input });
+}
+
+export async function apiListClockFailures(department?: string): Promise<{ failures: Record<string, unknown>[] }> {
+  const q = department ? "?department=" + encodeURIComponent(department) : "";
+  return apiReq("/api/attendance/failures" + q);
+}
+
+export async function apiPostAnnouncement(input: { audience?: string; text: string }): Promise<{ announcement: Record<string, unknown> }> {
+  return apiReq("/api/announcements", { method: "POST", body: input });
+}
+
+export async function apiDeleteAnnouncement(id: string): Promise<{ deleted: boolean; id: string }> {
+  return apiReq("/api/announcements/" + encodeURIComponent(id), { method: "DELETE" });
+}
+
+export async function apiAckAnnouncement(id: string): Promise<{ acknowledged: boolean }> {
+  return apiReq("/api/announcements/" + encodeURIComponent(id) + "/ack", { method: "POST", body: {} });
 }
 
 export async function apiClaimHkTask(taskId: string): Promise<{ ok: boolean; task?: Record<string, unknown> }> {
