@@ -59,6 +59,7 @@ runSuite("attendance-parity-wave1", "node", ["--experimental-strip-types", "test
 runSuite("attendance-parity-wave2", "node", ["--experimental-strip-types", "tests/attendance-parity-wave2.test.mjs"], serverDir);
 runSuite("attendance-parity-wave3", "node", ["--experimental-strip-types", "tests/attendance-parity-wave3.test.mjs"], serverDir);
 runSuite("cloudflare-test-rig", "node", ["--experimental-strip-types", "tests/cloudflare-test-rig.test.ts"], serverDir);
+runSuite("rig-guided-tester", "node", ["--experimental-strip-types", "tests/rig-guided-tester.test.mjs"], serverDir);
 runSuite(
   "audit-independent-api",
   "node",

@@ -118,7 +118,7 @@ function cookieHeaderFromSetCookie(setCookie: string): string {
 
 await runTest("production mode hides rig routes and keeps a real clock", async () => {
   const f = await fixture(false);
-  for (const path of ["/rig", "/rig-api/state", "/rig-api/clock", "/slot/1/api/auth/me"]) {
+  for (const path of ["/rig", "/rig-api/state", "/rig-api/clock", "/rig-api/check-step?step=M1.1", "/rig-api/guided-steps", "/slot/1/api/auth/me"]) {
     const res = await f.call(path);
     assert.equal(res.status, 404, path);
   }

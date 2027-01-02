@@ -60,6 +60,17 @@ export const TEST_RIG_HTML = `<!DOCTYPE html>
     th, td { border-bottom: 1px solid var(--line); text-align: left; padding: 4px; vertical-align: top; }
     .hidden { display: none; }
     .error { color: var(--danger); }
+    .guided-progress { font-weight: 700; }
+    .guided-modules { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+    .guided-step { border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin-bottom: 8px; background: var(--card); }
+    .guided-step h3 { margin: 0 0 6px; font-size: 14px; }
+    .guided-actions { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+    .guided-note { width: 100%; margin-top: 6px; }
+    .guided-wait { background: #e2e8f0; color: #0f172a; }
+    .guided-pass { outline: 2px solid var(--pri); }
+    .guided-fail { outline: 2px solid var(--danger); }
+    .guided-module { background: #e2e8f0; color: #0f172a; }
+    .guided-module.active { background: var(--pri); color: white; }
     @media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -107,11 +118,32 @@ export const TEST_RIG_HTML = `<!DOCTYPE html>
           <button type="button" class="tab" data-tab="inventory">Inventory</button>
           <button type="button" class="tab" data-tab="workflows">Workflows</button>
           <button type="button" class="tab" data-tab="onduty">On Duty</button>
+          <button type="button" class="tab" data-tab="guided">Guided Test</button>
         </div>
         <div id="tab-feed" class="tab-panel active"><ol id="feed-list" class="feed"></ol></div>
         <div id="tab-inventory" class="tab-panel"><div id="inventory-view"></div></div>
         <div id="tab-workflows" class="tab-panel"><div id="workflow-view"></div></div>
         <div id="tab-onduty" class="tab-panel"><div id="onduty-view"></div></div>
+        <div id="tab-guided" class="tab-panel">
+          <div class="toolbar">
+            <span id="guided-progress" class="guided-progress">0/0</span>
+            <button type="button" id="guided-load-roles">Load Roles</button>
+            <button type="button" id="guided-check-all">Check All DB</button>
+            <button type="button" id="guided-copy-failed" class="ghost">Copy Failed Steps</button>
+            <button type="button" id="guided-reset" class="ghost">Reset Checklist</button>
+          </div>
+          <div class="guided-modules">
+            <button type="button" class="guided-module active" data-module="1">Module 1 Login <span data-module-count="1">0/0</span></button>
+            <button type="button" class="guided-module" data-module="2">Module 2 Shifts <span data-module-count="2">0/0</span></button>
+            <button type="button" class="guided-module" data-module="3">Module 3 Clock <span data-module-count="3">0/0</span></button>
+            <button type="button" class="guided-module" data-module="4">Module 4 OT <span data-module-count="4">0/0</span></button>
+            <button type="button" class="guided-module" data-module="5">Module 5 Leave <span data-module-count="5">0/0</span></button>
+            <button type="button" class="guided-module" data-module="6">Module 6 Housekeeping <span data-module-count="6">0/0</span></button>
+            <button type="button" class="guided-module" data-module="7">Module 7 Reports <span data-module-count="7">0/0</span></button>
+          </div>
+          <p class="muted">Each step has a Check DB button that reads myoa-test-db live. Pass and Fail stay on this browser.</p>
+          <div id="guided-steps"></div>
+        </div>
       </aside>
     </main>
   </div>
@@ -702,6 +734,9 @@ async function loadState() {
   applyState(state);
   gate.classList.add("hidden");
   workbench.classList.remove("hidden");
+  if (!guidedSteps.length) {
+    loadGuidedCatalog().catch((err) => console.error("rig_guided_catalog_failed", err instanceof Error ? err.message : String(err)));
+  }
   await refreshAllPhoneIdentities();
   if (phones.length) layoutPhones();
   return true;
@@ -808,13 +843,329 @@ document.getElementById("reset-ops").addEventListener("click", async () => {
   }
 });
 
-for (const tab of document.querySelectorAll(".tab")) {
+const GUIDED_STORE_KEY = "myoa_rig_guided_checklist";
+let guidedSteps = [];
+let guidedModule = 1;
+let guidedChecks = {};
+let guidedBusy = false;
+
+function readGuidedStore() {
+  try {
+    const raw = localStorage.getItem(GUIDED_STORE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      console.error("rig_guided_store_invalid", "stored checklist is not an object");
+      return {};
+    }
+    return parsed;
+  } catch (err) {
+    console.error("rig_guided_store_read_failed", err instanceof Error ? err.message : String(err));
+    return {};
+  }
+}
+
+function writeGuidedStore(store) {
+  try {
+    localStorage.setItem(GUIDED_STORE_KEY, JSON.stringify(store));
+  } catch (err) {
+    console.error("rig_guided_store_write_failed", err instanceof Error ? err.message : String(err));
+  }
+}
+
+function guidedStore() {
+  return readGuidedStore();
+}
+
+function guidedEntry(stepId) {
+  const store = guidedStore();
+  const row = store[stepId];
+  if (!row || typeof row !== "object") return { status: "", note: "" };
+  return { status: String(row.status || ""), note: String(row.note || "") };
+}
+
+function setGuidedEntry(stepId, patch) {
+  const store = guidedStore();
+  const current = guidedEntry(stepId);
+  store[stepId] = { status: patch.status !== undefined ? patch.status : current.status, note: patch.note !== undefined ? patch.note : current.note };
+  writeGuidedStore(store);
+}
+
+function guidedStepsForModule(moduleNumber) {
+  return guidedSteps.filter((step) => Number(step.module) === Number(moduleNumber));
+}
+
+function updateGuidedCounts() {
+  let done = 0;
+  for (const step of guidedSteps) {
+    if (guidedEntry(step.id).status === "pass") done += 1;
+  }
+  const progress = document.getElementById("guided-progress");
+  if (progress) progress.textContent = done + "/" + guidedSteps.length;
+  else console.error("rig_guided_progress_missing", "guided progress node is missing");
+  for (let moduleNumber = 1; moduleNumber <= 7; moduleNumber += 1) {
+    const steps = guidedStepsForModule(moduleNumber);
+    const passed = steps.filter((step) => guidedEntry(step.id).status === "pass").length;
+    const badge = document.querySelector("[data-module-count='" + moduleNumber + "']");
+    if (badge) badge.textContent = passed + "/" + steps.length;
+    else console.error("rig_guided_module_count_missing", moduleNumber);
+  }
+}
+
+function renderGuidedDbBadge(parent, stepId) {
+  const check = guidedChecks[stepId];
+  const badge = el("span", { className: check && check.verified ? "badge" : "badge guided-wait" }, check ? (check.verified ? "DB Verified" : "Waiting") : "Waiting");
+  parent.appendChild(badge);
+  if (check && check.summary) parent.appendChild(el("div", { className: "muted" }, check.summary));
+}
+
+function renderGuidedSteps() {
+  const root = document.getElementById("guided-steps");
+  if (!root) {
+    console.error("rig_guided_steps_missing", "guided steps node is missing");
+    return;
+  }
+  clear(root);
+  const steps = guidedStepsForModule(guidedModule);
+  if (!steps.length) {
+    root.appendChild(el("p", { className: "muted" }, "Guided steps are not loaded yet."));
+    updateGuidedCounts();
+    return;
+  }
+  for (const step of steps) {
+    const entry = guidedEntry(step.id);
+    const card = el("article", { className: "guided-step" + (entry.status === "pass" ? " guided-pass" : entry.status === "fail" ? " guided-fail" : ""), "data-step-id": step.id });
+    card.appendChild(el("h3", null, step.id + " · " + step.title));
+    card.appendChild(el("div", { className: "badge" }, step.slot));
+    card.appendChild(el("p", null, "Action: " + step.action));
+    card.appendChild(el("p", null, "Expected: " + step.expected));
+    const dbRow = el("div", { className: "guided-actions" });
+    const checkBtn = el("button", { type: "button" }, "Check DB");
+    checkBtn.addEventListener("click", () => {
+      checkGuidedStep(step.id).catch((err) => {
+        console.error("rig_guided_check_failed", step.id, err instanceof Error ? err.message : String(err));
+      });
+    });
+    dbRow.appendChild(checkBtn);
+    renderGuidedDbBadge(dbRow, step.id);
+    card.appendChild(dbRow);
+    const actions = el("div", { className: "guided-actions" });
+    const passBtn = el("button", { type: "button" }, "Pass");
+    const failBtn = el("button", { type: "button", className: "danger" }, "Fail");
+    passBtn.addEventListener("click", () => {
+      setGuidedEntry(step.id, { status: entry.status === "pass" ? "" : "pass" });
+      renderGuidedSteps();
+    });
+    failBtn.addEventListener("click", () => {
+      setGuidedEntry(step.id, { status: entry.status === "fail" ? "" : "fail" });
+      renderGuidedSteps();
+    });
+    actions.appendChild(passBtn);
+    actions.appendChild(failBtn);
+    card.appendChild(actions);
+    const note = el("input", { className: "guided-note", type: "text", maxlength: "240", placeholder: "Note" });
+    note.value = entry.note;
+    note.addEventListener("change", () => {
+      setGuidedEntry(step.id, { note: note.value });
+      updateGuidedCounts();
+    });
+    card.appendChild(note);
+    root.appendChild(card);
+  }
+  updateGuidedCounts();
+}
+
+async function loadGuidedCatalog() {
+  const res = await fetch("/rig-api/guided-steps", { credentials: "include" });
+  if (res.status === 401 || res.status === 403) {
+    console.error("rig_guided_catalog_denied", res.status);
+    return false;
+  }
+  if (!res.ok) {
+    console.error("rig_guided_catalog_failed", res.status);
+    return false;
+  }
+  const body = await res.json().catch((err) => {
+    console.error("rig_guided_catalog_json_failed", err instanceof Error ? err.message : String(err));
+    return null;
+  });
+  if (!body || !Array.isArray(body.steps)) {
+    console.error("rig_guided_catalog_invalid", "guided steps payload is missing");
+    return false;
+  }
+  guidedSteps = body.steps;
+  renderGuidedSteps();
+  return true;
+}
+
+async function checkGuidedStep(stepId) {
+  const res = await fetch("/rig-api/check-step?step=" + encodeURIComponent(stepId), { credentials: "include" });
+  const body = await res.json().catch((err) => {
+    console.error("rig_guided_check_json_failed", stepId, err instanceof Error ? err.message : String(err));
+    return {};
+  });
+  if (!res.ok) {
+    guidedChecks[stepId] = { verified: false, summary: body.message || ("Check failed with HTTP " + res.status) };
+    renderGuidedSteps();
+    return guidedChecks[stepId];
+  }
+  guidedChecks[stepId] = { verified: Boolean(body.verified), summary: String(body.summary || "") };
+  renderGuidedSteps();
+  return guidedChecks[stepId];
+}
+
+async function checkAllGuidedDb() {
+  if (guidedBusy) {
+    console.error("rig_guided_check_all_skipped", "a guided check is already running");
+    return;
+  }
+  guidedBusy = true;
+  try {
+    for (const step of guidedStepsForModule(guidedModule)) {
+      await checkGuidedStep(step.id);
+    }
+  } finally {
+    guidedBusy = false;
+  }
+}
+
+function pickStaffByRole(predicate) {
+  return sortedStaff().find(predicate) || null;
+}
+
+function rolesForModule(moduleNumber) {
+  const staffHk = pickStaffByRole((s) => s.role === "staff" && s.department === "Housekeeping") || pickStaffByRole((s) => s.role === "staff");
+  const hodHk = pickStaffByRole((s) => s.role === "hod" && s.department === "Housekeeping") || pickStaffByRole((s) => s.role === "hod");
+  const hodAny = pickStaffByRole((s) => s.role === "hod") || hodHk;
+  const manager = pickStaffByRole((s) => s.role === "hm") || pickStaffByRole((s) => s.role === "admin") || pickStaffByRole((s) => s.role === "superuser");
+  if (Number(moduleNumber) === 6) return [staffHk, hodHk || hodAny, manager];
+  return [staffHk, hodAny, manager];
+}
+
+async function ensureThreePhones() {
+  while (phones.length < 3) {
+    const before = phones.length;
+    await addPhone();
+    if (phones.length === before) {
+      console.error("rig_guided_add_phone_skipped", "could not add phone for Load Roles");
+      break;
+    }
+  }
+}
+
+async function loadGuidedRoles() {
+  if (!staff.length) {
+    console.error("rig_guided_load_roles_skipped", "staff list is empty");
+    alert("Staff list is not loaded yet.");
+    return;
+  }
+  await ensureThreePhones();
+  const picks = rolesForModule(guidedModule);
+  for (let i = 0; i < 3; i += 1) {
+    const phone = phones.find((item) => item.slotNumber === i + 1) || phones[i];
+    const person = picks[i];
+    if (!phone) {
+      console.error("rig_guided_load_roles_missing_phone", i + 1);
+      continue;
+    }
+    if (!person) {
+      console.error("rig_guided_load_roles_missing_staff", i + 1, "no matching active staff for this slot");
+      continue;
+    }
+    activateSlot(phone.slotId);
+    await quickLoginPhone(phone, person.uid);
+  }
+}
+
+async function copyFailedGuidedSteps() {
+  const lines = ["Failed guided steps"];
+  for (const step of guidedSteps) {
+    const entry = guidedEntry(step.id);
+    if (entry.status !== "fail") continue;
+    const check = guidedChecks[step.id];
+    lines.push("- " + step.id + " " + step.title + (entry.note ? " | note: " + entry.note : "") + (check && check.summary ? " | DB: " + check.summary : ""));
+  }
+  if (lines.length === 1) {
+    console.error("rig_guided_copy_failed_skipped", "no failed steps to copy");
+    lines.push("- none");
+  }
+  const text = lines.join("\\n");
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (err) {
+    console.error("rig_guided_copy_failed", err instanceof Error ? err.message : String(err));
+    alert("Could not copy failed steps.");
+  }
+}
+
+function resetGuidedModule() {
+  const store = guidedStore();
+  for (const step of guidedStepsForModule(guidedModule)) {
+    delete store[step.id];
+    delete guidedChecks[step.id];
+  }
+  writeGuidedStore(store);
+  renderGuidedSteps();
+}
+
+for (const tab of document.querySelectorAll(".tabs .tab")) {
   tab.addEventListener("click", () => {
-    for (const t of document.querySelectorAll(".tab")) t.classList.remove("active");
+    for (const t of document.querySelectorAll(".tabs .tab")) t.classList.remove("active");
     for (const p of document.querySelectorAll(".tab-panel")) p.classList.remove("active");
     tab.classList.add("active");
-    document.getElementById("tab-" + tab.dataset.tab).classList.add("active");
+    const panel = document.getElementById("tab-" + tab.dataset.tab);
+    if (!panel) {
+      console.error("rig_tab_panel_missing", tab.dataset.tab);
+      return;
+    }
+    panel.classList.add("active");
+    if (tab.dataset.tab === "guided") {
+      loadGuidedCatalog().catch((err) => console.error("rig_guided_catalog_failed", err instanceof Error ? err.message : String(err)));
+    }
   });
+}
+
+for (const btn of document.querySelectorAll(".guided-module")) {
+  btn.addEventListener("click", () => {
+    for (const other of document.querySelectorAll(".guided-module")) other.classList.remove("active");
+    btn.classList.add("active");
+    guidedModule = Number(btn.getAttribute("data-module") || "1");
+    renderGuidedSteps();
+  });
+}
+
+const guidedLoadRoles = document.getElementById("guided-load-roles");
+if (guidedLoadRoles) {
+  guidedLoadRoles.addEventListener("click", () => {
+    loadGuidedRoles().catch((err) => console.error("rig_guided_load_roles_failed", err instanceof Error ? err.message : String(err)));
+  });
+} else {
+  console.error("rig_guided_load_roles_missing", "Load Roles button is missing");
+}
+
+const guidedCheckAll = document.getElementById("guided-check-all");
+if (guidedCheckAll) {
+  guidedCheckAll.addEventListener("click", () => {
+    checkAllGuidedDb().catch((err) => console.error("rig_guided_check_all_failed", err instanceof Error ? err.message : String(err)));
+  });
+} else {
+  console.error("rig_guided_check_all_missing", "Check All DB button is missing");
+}
+
+const guidedCopyFailed = document.getElementById("guided-copy-failed");
+if (guidedCopyFailed) {
+  guidedCopyFailed.addEventListener("click", () => {
+    copyFailedGuidedSteps().catch((err) => console.error("rig_guided_copy_failed", err instanceof Error ? err.message : String(err)));
+  });
+} else {
+  console.error("rig_guided_copy_missing", "Copy Failed Steps button is missing");
+}
+
+const guidedReset = document.getElementById("guided-reset");
+if (guidedReset) {
+  guidedReset.addEventListener("click", () => resetGuidedModule());
+} else {
+  console.error("rig_guided_reset_missing", "Reset Checklist button is missing");
 }
 
 const phoneViewportObserver = typeof ResizeObserver === "function"
