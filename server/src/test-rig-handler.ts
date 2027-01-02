@@ -28,6 +28,7 @@ import {
   rewriteSetCookieForSlot,
   slotCookieName,
 } from "./test-rig-slot.ts";
+import { checkGuidedStep, GUIDED_STEPS, isGuidedStepId } from "./test-rig-guided.ts";
 import { TEST_RIG_HTML, TEST_RIG_JS } from "./test-rig-ui.ts";
 import { preferredStaffName, type MyoaEnv, type SessionUser, type UserRecord } from "./types.ts";
 
@@ -512,6 +513,26 @@ export async function handleTestRigRequest(request: Request, env: MyoaEnv): Prom
     }
     const events = await listRigEvents(db, afterId);
     return json({ events, lastEventId: events.length ? events[events.length - 1].id : afterId || 0 });
+  }
+  if (pathname === "/rig-api/guided-steps" && request.method === "GET") {
+    const manager = await requireRigManager(request, db, now);
+    if (manager instanceof Response) return manager;
+    return json({ ok: true, steps: GUIDED_STEPS });
+  }
+  if (pathname === "/rig-api/check-step" && request.method === "GET") {
+    const manager = await requireRigManager(request, db, now);
+    if (manager instanceof Response) return manager;
+    const step = String(url.searchParams.get("step") || "").trim();
+    if (!step || !isGuidedStepId(step)) {
+      console.error("test_rig.check_step_unknown", step || "(empty)");
+      return badRequest("UNKNOWN_STEP", "step must be a known guided test step id.");
+    }
+    try {
+      return json(await checkGuidedStep(db, step, now));
+    } catch (err) {
+      console.error("test_rig.check_step_failed", step, err instanceof Error ? err.message : String(err));
+      return json({ error: "CHECK_STEP_FAILED", message: "Guided step check failed." }, 500);
+    }
   }
   if (pathname === "/rig-api/state" && request.method === "GET") {
     const manager = await requireRigManager(request, db, now);
