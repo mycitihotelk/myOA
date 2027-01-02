@@ -43,6 +43,7 @@ import { CLOCK_LEAD_MS, addIsoDays, fmtClock, fmtKlHhmm, fmtKlMs, otShiftConflic
 import { hkEndShiftVisible, isHkAttendantRole } from "../hkShiftWindow";
 import { MyPerformanceCard } from "./ReportsAndAuditScreens";
 import { ManageShiftsPanel, canOpenManageShifts } from "../components/ManageShiftsPanel";
+import { StaffShiftManager, canOpenStaffShiftManager } from "../components/StaffShiftManager";
 import { tr, tx } from "../i18nV33";
 import { SHOW_PUBLIC_HOLIDAYS_UI, calendarCodeDisplay, publicHolidayDayLabel, publicHolidayGroupLabel } from "../uiFlags";
 
@@ -2634,7 +2635,7 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
   );
 }
 
-function RosterView({ sa, setSa, staff, onToast, viewMode = "manager" }: P & { viewMode?: "personal" | "manager" }) {
+function RosterView({ sa, setSa, staff, onToast, viewMode = "manager", setTab }: P & { viewMode?: "personal" | "manager"; setTab?: (t: string) => void }) {
   const myId = staff.id || staffIdForRole(staff.role);
   const personal = viewMode === "personal";
   const isHod = isDeptHod(staff.role);
@@ -2643,6 +2644,7 @@ function RosterView({ sa, setSa, staff, onToast, viewMode = "manager" }: P & { v
   const [selectedId, setSelectedId] = useState(myId);
   const [manageShiftsOpen, setManageShiftsOpen] = useState(false);
   const canManageShifts = canOpenManageShifts(staff, sa);
+  const canStaffShiftManager = canOpenStaffShiftManager(staff, sa);
   const targetId = canPick ? selectedId : myId;
   const person = sa.people.find((p) => p.id === targetId) || sa.people.find((p) => p.id === myId);
   const shiftDef = sa.adminCfg.shiftDefs.find((s) => s.code === person?.defaultShiftCode);
@@ -2700,7 +2702,6 @@ function RosterView({ sa, setSa, staff, onToast, viewMode = "manager" }: P & { v
     const kind = entry ? (useDraft ? entry.kind : entry.draft ? entry.publishedKind ?? entry.kind : entry.kind) : "";
     const shiftText = entry ? (useDraft ? entry.shift : entry.draft ? entry.publishedShift ?? entry.shift : entry.shift) : "";
     const leaveHit = sa.leaves.find((l) => l.staffId === targetId && l.status === "Approved" && l.from <= key && l.to >= key);
-    const projected = key >= hotelToday;
     const onDuty = kind === "work" && !leaveHit;
     let time = "";
     if (entry?.calendarCode) time = calendarCodeDisplay(entry.calendarCode);
@@ -2709,7 +2710,7 @@ function RosterView({ sa, setSa, staff, onToast, viewMode = "manager" }: P & { v
     else if (kind === "ph") time = SHOW_PUBLIC_HOLIDAYS_UI ? "PH" : "Off";
     else if (kind === "leave") time = entry.leaveType || "LV";
     else if (entry.statusCode === "NS") time = "NS";
-    else if (kind === "work") time = projected ? (person?.defaultShiftCode || shiftText) : (person?.defaultShiftCode || shiftText);
+    else if (kind === "work") time = shiftText || person?.defaultShiftCode || "";
     else time = "Off";
     cells.push({ day: d, onDuty, kind: leaveHit ? "leave" : kind, time, title: entry ? key + " · " + time : key });
   }
@@ -2725,6 +2726,9 @@ function RosterView({ sa, setSa, staff, onToast, viewMode = "manager" }: P & { v
           </div>
           {canManageShifts && (
             <button type="button" className="btn blue sm" data-testid="manage-shifts-btn" onClick={() => setManageShiftsOpen(true)}>{tx("Manage Shifts")}</button>
+          )}
+          {canStaffShiftManager && setTab && (
+            <button type="button" className="btn outline sm" data-testid="staff-shift-manager-btn" onClick={() => setTab("staff-shifts")}>{tx("Staff Shift Manager")}</button>
           )}
         </div>
       </div>
@@ -2800,6 +2804,8 @@ export function AttendanceHub({ sa, setSa, staff, onToast, online = true, tab, s
   const curTab = tab || "clock";
   const isBoard = curTab === "live" || curTab === "register";
   const isRoster = curTab === "clock" || curTab === "roster";
+  const isStaffShifts = curTab === "staff-shifts";
+  const canStaffShiftManager = canOpenStaffShiftManager(staff, sa);
 
   return (
     <div>
@@ -2821,7 +2827,8 @@ export function AttendanceHub({ sa, setSa, staff, onToast, online = true, tab, s
           </div>
         </div>
       )}
-      {isRoster && <RosterView sa={sa} setSa={setSa} staff={staff} onToast={onToast} viewMode={viewMode} />}
+      {isRoster && <RosterView sa={sa} setSa={setSa} staff={staff} onToast={onToast} viewMode={viewMode} setTab={setTab} />}
+      {isStaffShifts && canStaffShiftManager && <StaffShiftManager sa={sa} setSa={setSa} staff={staff} onToast={onToast} />}
       {curTab === "live" && <LiveAndRegisterTab sa={sa} setSa={setSa} staff={staff} onToast={onToast} mode="live" />}
       {curTab === "ot" && <OtPanel sa={sa} setSa={setSa} staff={staff} onToast={onToast} viewMode={otViewMode} />}
       {curTab === "myperf" && <MyPerformanceCard sa={sa} staff={staff} />}

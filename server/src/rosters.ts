@@ -677,13 +677,11 @@ function calendarCodeFromResolved(
   shiftCode: string,
   leaveType: string | null,
   currentShiftCode: string,
-  projectCurrent: boolean,
 ): string {
   if (leaveType) return leaveType;
   if (dayType === "PH") return "PH";
   if (dayType === "NS") return "NS";
   if (dayType === "R") return "Off";
-  if (projectCurrent) return currentShiftCode || shiftCode || "";
   return shiftCode || currentShiftCode || "";
 }
 
@@ -756,7 +754,6 @@ export async function lockDailyShiftSnapshots(db: SqlDatabase, now = new Date(),
       workedShift || eff.shiftCode,
       leaveType,
       user.default_shift_code || "",
-      false,
     );
     await persistDailyShiftSnapshot(
       db,
@@ -868,7 +865,7 @@ export async function listEffectiveRoster(
       const source: EffectiveRosterDay["source"] =
         eff.dayType === "NS" ? "ns" : eff.dayType === "PH" ? "holiday" : overrides[date] ? "override" : "pattern";
       const leaveType = leaveOn(u.uid, date);
-      let calendarCode = calendarCodeFromResolved(eff.dayType, eff.shiftCode, leaveType, u.default_shift_code || "", date >= hotelToday);
+      let calendarCode = calendarCodeFromResolved(eff.dayType, eff.shiftCode, leaveType, u.default_shift_code || "");
       let locked = false;
       if (date < hotelToday) {
         let snap = snapshotByKey.get(snapshotKey(u.uid, date)) ?? null;
@@ -880,7 +877,6 @@ export async function listEffectiveRoster(
             workedShift || eff.shiftCode,
             leaveType,
             u.default_shift_code || "",
-            false,
           );
           snap = await persistDailyShiftSnapshot(
             db,
@@ -1139,4 +1135,64 @@ export async function deactivateShiftWithReassignment(
     });
   }
   return { shift, reassignedStaff, reassignedRosterEntries, reassignedTo: targetRow ? targetRow.code : null };
+}
+
+export async function updateStaffDefaultShift(
+  db: SqlDatabase,
+  actor: SessionUser,
+  input: { uid: string; defaultShiftCode: string },
+  now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
+): Promise<{ uid: string; defaultShiftCode: string; department: string }> {
+  if (!canManageRoster(actor)) {
+    throw new ApiError(403, "FORBIDDEN", "Not permitted to change staff default shifts.");
+  }
+  const sql = sqlFromScope(db, scope);
+  const uid = String(input.uid ?? "").trim();
+  const code = String(input.defaultShiftCode ?? "").trim().toUpperCase();
+  if (!uid) throw new ApiError(400, "INVALID_UID", "Staff uid is required.");
+  if (!code) throw new ApiError(400, "INVALID_SHIFT_CODE", "Shift code is required.");
+  const user = await sql.queryOne<UserRecord>("SELECT * FROM users WHERE uid = ?", [uid]);
+  if (!user) throw new ApiError(404, "USER_NOT_FOUND", "Staff member not found.");
+  if (isNonStaff(user.role)) {
+    throw new ApiError(400, "NON_STAFF_USER", "Admin and Superuser accounts cannot be assigned a default shift.");
+  }
+  if (!canAccessDepartment(actor, user.department)) {
+    throw new ApiError(403, "FORBIDDEN", "Cannot change default shift for another department.");
+  }
+  const shift = await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]);
+  if (!shift || Number(shift.active) !== 1) {
+    throw new ApiError(400, "UNKNOWN_SHIFT_CODE", "Shift code must be an active shift.");
+  }
+  if (shift.department !== user.department) {
+    throw new ApiError(403, "FORBIDDEN", "Shift code is not valid for this staff member's department.");
+  }
+  if (hodOwnDepartmentOnly(actor) && shift.department !== actor.department) {
+    throw new ApiError(403, "FORBIDDEN", "Department managers can only assign shifts for their own department.");
+  }
+  const previous = String(user.default_shift_code || "");
+  if (previous.trim().toUpperCase() === code) {
+    console.error("staff.default_shift_unchanged", scope.tenantId, uid, code);
+    return { uid: user.uid, defaultShiftCode: previous, department: user.department };
+  }
+  const nowIso = now.toISOString();
+  const updated = await sql.execute(
+    "UPDATE users SET default_shift_code = ?, version = version + 1, updated_at = ? WHERE uid = ? AND version = ?",
+    [code, nowIso, uid, user.version],
+  );
+  if (updated.changes !== 1) {
+    throw new ApiError(409, "CONCURRENT_MODIFICATION", "This user was modified by another request. Please refresh.");
+  }
+  await appendAuditLog(db, {
+    actorId: actor.uid,
+    actorRole: actor.role,
+    action: "user.default_shift_change",
+    entityType: "user",
+    entityId: uid,
+    details: { from: previous, to: code, department: user.department },
+    at: nowIso,
+  });
+  const stored = await sql.queryOne<UserRecord>("SELECT * FROM users WHERE uid = ?", [uid]);
+  if (!stored) throw new ApiError(500, "USER_READ_FAILED", "Updated staff member could not be read.");
+  return { uid: stored.uid, defaultShiftCode: stored.default_shift_code || "", department: stored.department };
 }

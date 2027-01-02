@@ -105,6 +105,7 @@ import {
   publishRoster,
   saveRosterDraft,
   unlockMonthPeriod,
+  updateStaffDefaultShift,
   upsertShift,
   type RosterDayEntry,
 } from "./rosters.ts";
@@ -585,6 +586,13 @@ export async function handleRequest(
     if (method === "POST" && path === "/api/rosters/copy-last-week") {
       const body = await readJson<{ uids: string[]; targetWeekStart: string }>(request);
       return json(request, await copyLastWeekRoster(db, actor, body, now, opsScope));
+    }
+    if (method === "POST" && path === "/api/rosters/staff-default-shift") {
+      const body = await readJson<{ uid?: string; defaultShiftCode?: string; default_shift_code?: string }>(request);
+      return json(request, await updateStaffDefaultShift(db, actor, {
+        uid: String(body.uid ?? ""),
+        defaultShiftCode: String(body.defaultShiftCode ?? body.default_shift_code ?? ""),
+      }, now, opsScope));
     }
     if (method === "POST" && path === "/api/month-locks") {
       const body = await readJson<{ periodKey: string }>(request);

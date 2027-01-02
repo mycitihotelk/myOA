@@ -401,7 +401,12 @@ const SECTIONS: { id: SectionKey; title: string; sub: string }[] = [
 export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast, canImpersonate, onViewAsUser, canEditMaintInventory, currentUserId, onToggleUserActive, onDeleteUser }: Props) {
   const allowed = canOpenAdminSettings(staff.role, sa);
   const isMaintManager = canEditMaintInventory ?? staff.role === "engineering";
-  const [openSec, setOpenSec] = useState<SectionKey | null>(isMaintManager ? "maint_inventory" : null);
+  const isFullAdminSetup = staff.role === "admin" || staff.role === "superuser" || staff.role === "hm";
+  const maintOnlySetup = isMaintManager && !isFullAdminSetup;
+  const visibleSections = maintOnlySetup
+    ? SECTIONS.filter((x) => x.id === "maint_inventory")
+    : SECTIONS.filter((x) => SHOW_PUBLIC_HOLIDAYS_UI || x.id !== "holidays");
+  const [openSec, setOpenSec] = useState<SectionKey | null>(null);
   const [newMaintName, setNewMaintName] = useState("");
   const [newMaintInvCat, setNewMaintInvCat] = useState("Electrical");
   const [newMaintUnit, setNewMaintUnit] = useState("pcs");
@@ -1978,17 +1983,26 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
 
   return (
     <div>
+      {!maintOnlySetup && (
       <div className="box soft row" style={{ flexWrap: "wrap", gap: 8 }}>
         <div>
-          <h3 className="h3" style={{ marginBottom: 2 }}>{tx("Admin Settings · 9 Guided Setup Wizards")}</h3>
+          <h3 className="h3" style={{ marginBottom: 2 }}>{tx("Admin Settings · Guided Setup")}</h3>
+          <div className="small">{visibleSections.length} {tx("Guided Setup Wizards")}</div>
           <div className="small">{tx("Every master-data section supports Manual Add/Edit/Delete + Real CSV/Excel Import + 10-Rule Cross-Setting Conflict Validator.")}</div>
         </div>
         <button className="btn outline sm" onClick={ () => setShowSchemaMap((v) => !v)}>
           {showSchemaMap ? tx("Hide D1 Schema Map") : tx("View D1 Schema Map")}
         </button>
       </div>
+      )}
+      {maintOnlySetup && !openSec && (
+        <div className="box" data-testid="maint-inventory-setup-card">
+          <h3 className="h3" style={{ marginBottom: 2 }}>{tx("Maintenance Inventory setup")}</h3>
+          <div className="small">{tx("Edit spare parts and tools stock or add items.")}</div>
+        </div>
+      )}
 
-      {showSchemaMap && (
+      {!maintOnlySetup && showSchemaMap && (
         <div className="box">
           <h3 className="h3">{tx("D1 Relational Schema & Migration Mapping (Attendance v33 + HK v1.8)")}</h3>
           <div className="tbl-wrap">
@@ -2010,7 +2024,7 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
 
       {!openSec ? (
         <div className="tile-grid-clean">
-          {(isMaintManager ? SECTIONS.filter((x) => x.id === "maint_inventory") : SECTIONS.filter((x) => SHOW_PUBLIC_HOLIDAYS_UI || x.id !== "holidays")).map((s) => (
+          {visibleSections.map((s) => (
             <div key={s.id} className="box" data-testid={"admin-settings-tile-" + s.id} style={{ marginBottom: 0, display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 8 }}>
               <div>
                 <strong>{s.title}</strong>
