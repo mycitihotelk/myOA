@@ -332,10 +332,11 @@ await withPage(async ({ evaluate }) => {
       };
     })()`);
     assert.equal(admin.openMaint, true);
-    assert.equal(admin.count, 12, "visible admin tiles=" + admin.count);
+    assert.equal(admin.count, 13, "visible admin tiles=" + admin.count);
     assert.equal(admin.staleNine, false, admin.text.slice(0, 400));
-    assert.match(admin.text, /12 Guided Setup Wizards/);
+    assert.match(admin.text, /13 Guided Setup Wizards/);
     assert.equal(admin.schema, true);
+    assert.equal(Boolean(await evaluate(`Boolean(document.querySelector("[data-testid='admin-settings-tile-staff_shift_manager']"))`)), true);
 
     await switchRole(evaluate, "Hafiz");
     await openAdminSettings(evaluate);
@@ -350,10 +351,43 @@ await withPage(async ({ evaluate }) => {
       };
     })()`);
     assert.equal(maint.setupCard, true, maint.text.slice(0, 400));
-    assert.deepEqual(maint.tiles, ["admin-settings-tile-maint_inventory"]);
+    assert.deepEqual(maint.tiles, ["admin-settings-tile-staff_shift_manager", "admin-settings-tile-shifts", "admin-settings-tile-maint_inventory"]);
     assert.equal(maint.schema, false);
     assert.equal(maint.staleNine, false);
     assert.equal(maint.openedSection12, false);
+    await evaluate(`document.querySelector("[data-testid='admin-settings-tile-staff_shift_manager'] button").click()`);
+    await evaluate(`new Promise((resolve, reject) => {
+      const start = Date.now();
+      const tick = () => {
+        if (document.querySelector("[data-testid='admin-staff-shift-manager'] [data-testid='staff-shift-grid']")) return resolve(true);
+        if (Date.now() - start > 8000) return reject(new Error("Maintenance Manager Staff Shift Manager did not render in Admin"));
+        setTimeout(tick, 50);
+      };
+      tick();
+    })`);
+
+    await switchRole(evaluate, "Farah");
+    await openAdminSettings(evaluate);
+    const hodAdmin = await evaluate(`(() => {
+      return {
+        tiles: [...document.querySelectorAll("[data-testid^='admin-settings-tile-']")].map((el) => el.getAttribute("data-testid")),
+        schema: /View D1 Schema Map/.test(document.body.innerText),
+        restricted: /Admin Settings Restricted/.test(document.body.innerText),
+      };
+    })()`);
+    assert.equal(hodAdmin.restricted, false, hodAdmin.tiles.join(","));
+    assert.deepEqual(hodAdmin.tiles, ["admin-settings-tile-staff_shift_manager", "admin-settings-tile-shifts"]);
+    assert.equal(hodAdmin.schema, false);
+    await evaluate(`document.querySelector("[data-testid='admin-settings-tile-staff_shift_manager'] button").click()`);
+    await evaluate(`new Promise((resolve, reject) => {
+      const start = Date.now();
+      const tick = () => {
+        if (document.querySelector("[data-testid='admin-staff-shift-manager'] [data-testid='staff-shift-grid']")) return resolve(true);
+        if (Date.now() - start > 8000) return reject(new Error("HOD Staff Shift Manager did not render in Admin"));
+        setTimeout(tick, 50);
+      };
+      tick();
+    })`);
   });
 });
 

@@ -56,7 +56,7 @@ import {
   applyCutoffSettings,
   cutoffSettingsFromUnknown,
 } from "./staffData";
-import { DEFAULT_OT_CUTOFF, DEFAULT_SALARY_CUTOFF } from "./payrollCutoff";
+import { DEFAULT_OT_CUTOFF, DEFAULT_SALARY_CUTOFF, payrollMonthForDate } from "./payrollCutoff";
 import { AttendanceHub, ClockCard, executeShiftClockIn } from "./screens/AttendanceScreens";
 import { LeaveModuleScreen } from "./screens/LeaveModuleScreen";
 import { leaveHeaderSubtitle, splitFromBalances } from "./leaveAdmin";
@@ -65,6 +65,7 @@ import {
   apiAcceptInvite,
   apiChangePassword,
   apiGetMonthlyReport,
+  apiGetRegisterReport,
   apiListLinenBatches,
   apiListLostFound,
   bumpAuthGeneration,
@@ -396,11 +397,19 @@ export function App(){
 
     // M045: Discard stale hydration if user logged out, logged in, or switched impersonation while requests were in flight
     if (myGen !== getAuthGeneration()) return;
-    const isMgrForBoard = ["hod", "hm", "hr", "admin", "superuser", "supervisor"].includes(user.role);
-    const [monthlyRes] = await Promise.allSettled([
-      isMgrForBoard ? apiGetMonthlyReport(klDateOffset(0).slice(0, 7)) : Promise.resolve(null),
+    const loadedCutoffsEarly = cutoffSettingsFromUnknown(settingsRes.status === "fulfilled" ? (settingsRes.value.settings || {}) : {});
+    const payrollPeriodKey = payrollMonthForDate(klDateOffset(0), loadedCutoffsEarly.salaryCutoff).key;
+    const [monthlyRes, registerRes] = await Promise.allSettled([
+      apiGetMonthlyReport(payrollPeriodKey),
+      apiGetRegisterReport(user.uid, payrollPeriodKey),
     ]);
     if (myGen !== getAuthGeneration()) return;
+    if (monthlyRes.status !== "fulfilled") {
+      console.error("hydrate.monthly_report_failed", monthlyRes.reason instanceof Error ? monthlyRes.reason.message : String(monthlyRes.reason));
+    }
+    if (registerRes.status !== "fulfilled") {
+      console.error("hydrate.register_report_failed", registerRes.reason instanceof Error ? registerRes.reason.message : String(registerRes.reason));
+    }
     if (impUsersRes.status === "fulfilled" && Array.isArray(impUsersRes.value.users)) {
       setImpersonationUsers(impUsersRes.value.users.filter((u) => u.active));
     }
@@ -600,11 +609,21 @@ export function App(){
       viewerCanActAsHm: Boolean(user.canActAsHm),
       myLeaveSplit: mySplit,
       laborLawLeave: settingsObj["labor_law_leave_entitlements"] as StaffAppState["laborLawLeave"] | undefined,
+      hodAwayUids: Array.isArray(settingsObj["hod_away_uids"]) ? (settingsObj["hod_away_uids"] as unknown[]).map(String) : [],
       dailyLedger: (() => {
         const out: StaffAppState["dailyLedger"] = [];
         const monthlyObj = monthlyRes.status === "fulfilled" ? monthlyRes.value : null;
-        const mLedgers = monthlyObj && Array.isArray(monthlyObj.ledgers) ? monthlyObj.ledgers : [];
+        const registerObj = registerRes.status === "fulfilled" ? registerRes.value : null;
+        const mLedgers = [
+          ...(monthlyObj && Array.isArray(monthlyObj.ledgers) ? monthlyObj.ledgers : []),
+          ...(registerObj && Array.isArray(registerObj.ledgers) ? registerObj.ledgers : []),
+          ...(registerObj && Array.isArray(registerObj.entries) ? registerObj.entries : []),
+        ];
+        const seenLedger = new Set<string>();
         for (const r of mLedgers) {
+          const key = String(r.uid || "") + "|" + String(r.work_date || "");
+          if (seenLedger.has(key)) continue;
+          seenLedger.add(key);
           out.push({
             id: String(r.id || r.uid + "-" + r.work_date),
             staffId: String(r.uid || ""),
@@ -678,6 +697,17 @@ export function App(){
           status: mappedStatus,
           otClockIn: o.ot_clock_in_time ? String(o.ot_clock_in_time) : undefined,
           otClockOut: o.ot_clock_out_time ? String(o.ot_clock_out_time) : undefined,
+          registerVoid: (() => {
+            try {
+              const flags = JSON.parse(String(o.ot_flags_json || "[]"));
+              return Array.isArray(flags) && flags.map(String).includes("register_void");
+            } catch (err) {
+              console.error("hydrate.ot_flags_parse_failed", err instanceof Error ? err.message : String(err));
+              return false;
+            }
+          })(),
+          voidReason: o.cancel_reason ? String(o.cancel_reason) : undefined,
+          needsPostMidnightEndTime: Number(o.needs_post_midnight_end_time || 0) === 1,
         };
       }),
       leaves: serverLeaves.map((l) => {
@@ -930,7 +960,7 @@ export function App(){
       )
     : role === "hod" || role === "fo_hod" || role === "accounts_hod" || role === "engineering" || isHm || isAdminRole;
   const showAudit = canViewAuditLog(role, sa);
-  const showAdminSettings = isHm || isAdminRole || isEngRole;
+  const showAdminSettings = isHm || isAdminRole || isHrRole || isHod;
   const showViewToggle = hasManagerViewToggle(role, sa);
 
   const assignedRolesForMe: AssignableRole[] = (() => {
@@ -1581,7 +1611,7 @@ export function App(){
             id: "settings",
             screen: "settings" as ScreenId,
             title: "Admin Settings",
-            desc: isEngRole ? "Maintenance Inventory (Admin Mode)" : "Guided Setup & Validator",
+            desc: isHod && !isHm && !isAdminRole && !isHrRole ? "Staff Shift Manager & Shifts Management" : "Guided Setup & Validator",
             icon: "settings" as const,
             tone: "purple" as const,
           },

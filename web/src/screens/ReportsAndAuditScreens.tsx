@@ -22,7 +22,9 @@ import {
   cutoffSettingsFromUnknown,
 } from "../staffData";
 import { tr, tx } from "../i18nV33";
-import { apiDownloadOperationalHoursCsv, apiExportBackup, apiGetOperationalHoursReport, apiGetSettings, isLiveServerMode } from "../apiClient";
+import { apiDownloadOperationalHoursCsv, apiExportBackup, apiGetOperationalHoursReport, apiGetRegisterReport, apiGetSettings, isLiveServerMode } from "../apiClient";
+import { downloadXlsx, printHtmlDocument } from "../lib/xlsxExport";
+import { payrollMonthForDate } from "../payrollCutoff";
 import { cutoffPeriod, DEFAULT_OT_CUTOFF, DEFAULT_SALARY_CUTOFF, isPayrollTaggedLeaveType, payrollMonthForLeave } from "../payrollCutoff";
 import { SHOW_PUBLIC_HOLIDAYS_UI, rosterShiftDisplay } from "../uiFlags";
 
@@ -34,9 +36,41 @@ interface Props {
   onToast: (m: string) => void;
 }
 
-export function MyPerformanceCard({ sa, staff }: { sa: StaffAppState; staff: StaffProfile }) {
+export function MyPerformanceCard({ sa, staff, setSa, onToast }: { sa: StaffAppState; staff: StaffProfile; setSa?: React.Dispatch<React.SetStateAction<StaffAppState>>; onToast?: (m: string) => void }) {
   const livePerf = isLiveServerMode();
   const meId = livePerf && staff.id ? staff.id : staffIdForRole(staff.role);
+  const todayPerf = livePerf ? klDateOffset(0) : "2026-12-20";
+  const [periodKey, setPeriodKey] = useState(() => payrollMonthForDate(todayPerf, sa.salaryCutoff).key);
+  useEffect(() => {
+    if (!livePerf || !meId) return;
+    apiGetRegisterReport(meId, periodKey).then((res) => {
+      const entries = Array.isArray(res.ledgers) ? res.ledgers : Array.isArray(res.entries) ? res.entries : [];
+      if (!setSa) {
+        console.error("performance.register_no_setter", meId);
+        return;
+      }
+      setSa((prev) => ({
+        ...prev,
+        dailyLedger: [
+          ...(prev.dailyLedger || []).filter((x) => x.staffId !== meId),
+          ...entries.map((r) => ({
+            id: String(r.id || meId + "-" + r.work_date),
+            staffId: meId,
+            date: String(r.work_date || ""),
+            clockIn: r.clock_in_time ? String(r.clock_in_time) : undefined,
+            clockOut: r.clock_out_time ? String(r.clock_out_time) : undefined,
+            status: (Number(r.late_minutes || 0) > 0 ? "Late" : r.clock_in_time ? "Present" : "Absent") as "Present" | "Late" | "Absent",
+            lateMin: Number(r.late_minutes || 0),
+            workedMin: Math.round(Number(r.normal_shift_hours || 0) * 60),
+            autoBreakMin: 60,
+          })),
+        ],
+      }));
+    }).catch((err) => {
+      console.error("performance.register_failed", err instanceof Error ? err.message : String(err));
+      onToast?.(err instanceof Error ? err.message : "Could not load performance history.");
+    });
+  }, [livePerf, meId, periodKey]);
   const me = sa.people.find((p) => p.id === meId) || (livePerf
     ? ({ id: staff.id || "", name: staff.name, nickname: staff.nickname, status: "Not in yet" } as StaffAppState["people"][number])
     : sa.people[0]);
@@ -73,6 +107,23 @@ export function MyPerformanceCard({ sa, staff }: { sa: StaffAppState; staff: Sta
   return (
     <div className="box">
       <h3 className="h3">{sa.lang === "en" ? tx("My Performance") : tr(sa.lang, "My Performance")} · {displayName(me)}</h3>
+      <div className="row-start" data-testid="performance-period-switch" style={{ flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+        <button className="btn grey sm" onClick={() => {
+          const [y, m] = periodKey.split("-").map(Number);
+          setPeriodKey(m === 1 ? (y - 1) + "-12" : y + "-" + String(m - 1).padStart(2, "0"));
+        }}>{tx("Prev")}</button>
+        <span className="small">{periodKey}</span>
+        <button className="btn grey sm" onClick={() => {
+          const [y, m] = periodKey.split("-").map(Number);
+          setPeriodKey(m === 12 ? (y + 1) + "-01" : y + "-" + String(m + 1).padStart(2, "0"));
+        }}>{tx("Next")}</button>
+        <button className="btn outline sm" data-testid="performance-xlsx" onClick={() => {
+          downloadXlsx("my-performance-" + periodKey + ".xlsx", [{ name: "Performance", rows: [["Date", "Status", "ClockIn", "ClockOut", "LateMin"], ...(sa.dailyLedger || []).filter((r) => r.staffId === meId).map((r) => [r.date, r.status, r.clockIn || "", r.clockOut || "", r.lateMin || 0])] }]);
+        }}>{tx("Download Excel (.xlsx)")}</button>
+        <button className="btn outline sm" data-testid="performance-pdf" onClick={() => {
+          printHtmlDocument(tx("My Performance"), "<h1>" + tx("My Performance") + "</h1><p>" + periodKey + "</p><p>" + onTimePct + "%</p>");
+        }}>{tx("Save PDF")}</button>
+      </div>
       <div className="row" style={{ gap: 14, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
         <svg width="96" height="96" viewBox="0 0 36 36" aria-label={tx("Attendance performance donut")}>
           <circle cx="18" cy="18" r="15.915" fill="transparent" stroke="#e2e8f0" strokeWidth="3.5" />
@@ -224,6 +275,10 @@ export function ReportsHubScreen({ sa, setSa, state, staff, onToast }: Props) {
   const isHod = isDeptHod(staff.role);
 
   const [tab, setTab] = useState<"owner" | "side" | "excel" | "myperf" | "hours" | "otreport">("side");
+  const [mgrDept, setMgrDept] = useState("All");
+  const [mgrShift, setMgrShift] = useState("All");
+  const [mgrStaff, setMgrStaff] = useState("All");
+  const canPayrollExport = staff.role === "hm" || staff.role === "hr" || staff.role === "admin" || staff.role === "superuser" || isEffectiveHm(staff.role, sa);
   const todayKl = isLiveServerMode() ? klDateOffset(0) : "2026-12-20";
   const salaryCutoff = sa.salaryCutoff || DEFAULT_SALARY_CUTOFF;
   const otCutoff = sa.otCutoff || DEFAULT_OT_CUTOFF;
@@ -287,8 +342,8 @@ export function ReportsHubScreen({ sa, setSa, state, staff, onToast }: Props) {
   const doExport = (fmt: "CSV" | "PDF" | "Excel (.xlsx)") => {
     const t = nowShortTime();
     const what = fmt + " Report (" + from + " → " + to + ")";
-    if (fmt === "CSV" || fmt === "Excel (.xlsx)") {
-      const periodRows = buildPayroll16Rows(sa, staff.role, staff.dept, from, to, payrollOtRange);
+    const periodRows = buildPayroll16Rows(sa, staff.role, staff.dept, from, to, payrollOtRange);
+    if (fmt === "CSV") {
       const csv = [
         ["StaffCode", "Name", "Department", "DaysWorked", "NightShifts", "LateMin", "EarlyOutMin", "AbsentDays", "AL_Days", "MC_Days", "PaidLeave", "UnpaidLeave", "NormalOT_App", "NormalOT_Verified", "RestOT_App", "RestOT_Verified", "PH_OT_App", "PH_OT_Verified"].map(csvCell).join(","),
         ...periodRows.map((r) => [r.staffCode, shownStaffName(r.name), r.department, r.daysWorked, r.nightShifts, r.lateMinutes, r.earlyOutMinutes, r.absentDays, r.annualLeaveDays, r.medicalLeaveDays, r.paidLeaveDays, r.unpaidLeaveDays, r.normalOtApproved, r.normalOtClocked, r.restOtApproved, r.restOtClocked, r.phOtApproved, r.phOtClocked].map(csvCell).join(",")),
@@ -298,14 +353,29 @@ export function ReportsHubScreen({ sa, setSa, state, staff, onToast }: Props) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = "MyCiti-Unified-Report-" + from + (fmt === "CSV" ? ".csv" : ".csv");
+        a.download = "MyCiti-Unified-Report-" + from + ".csv";
         document.body.appendChild(a);
         a.click();
         a.remove();
         URL.revokeObjectURL(url);
-      } catch {
-        // headless fallback
+      } catch (err) {
+        console.error("reports.csv_export_failed", err instanceof Error ? err.message : String(err));
       }
+    }
+    if (fmt === "Excel (.xlsx)") {
+      downloadXlsx("MyCiti-Unified-Report-" + from + ".xlsx", [{
+        name: "Payroll",
+        rows: [
+          ["StaffCode", "Name", "Department", "DaysWorked", "NightShifts", "LateMin", "EarlyOutMin", "AbsentDays", "AL_Days", "MC_Days", "PaidLeave", "UnpaidLeave", "NormalOT_App", "NormalOT_Verified", "RestOT_App", "RestOT_Verified", "PH_OT_App", "PH_OT_Verified"],
+          ...periodRows.map((r) => [r.staffCode, shownStaffName(r.name), r.department, r.daysWorked, r.nightShifts, r.lateMinutes, r.earlyOutMinutes, r.absentDays, r.annualLeaveDays, r.medicalLeaveDays, r.paidLeaveDays, r.unpaidLeaveDays, r.normalOtApproved, r.normalOtClocked, r.restOtApproved, r.restOtClocked, r.phOtApproved, r.phOtClocked]),
+        ],
+      }]);
+    }
+    if (fmt === "PDF") {
+      const html = "<h1>" + tx("Unified Reports Hub ·") + "</h1><p>" + from + " → " + to + "</p><table border='1' cellpadding='4'><tr><th>Staff</th><th>Dept</th><th>Days</th><th>Late</th><th>Absent</th></tr>" +
+        periodRows.map((r) => "<tr><td>" + shownStaffName(r.name) + "</td><td>" + r.department + "</td><td>" + r.daysWorked + "</td><td>" + r.lateMinutes + "</td><td>" + r.absentDays + "</td></tr>").join("") +
+        "</table>";
+      printHtmlDocument(tx("Export PDF"), html);
     }
     setSa((prev) => ({
       ...prev,
@@ -352,6 +422,7 @@ export function ReportsHubScreen({ sa, setSa, state, staff, onToast }: Props) {
                 <input className="inp" style={{ maxWidth: 135 }} type="date" value={to} onChange={(e) => { markCustomRange(); setTo(e.target.value); }} />
                 <button className="btn blue sm" onClick={ () => doExport("CSV")}>{tx("Export CSV")}</button>
                 <button className="btn outline sm" onClick={ () => doExport("PDF")}>{tx("Export PDF")}</button>
+                <button className="btn outline sm" onClick={ () => doExport("Excel (.xlsx)")}>{tx("Download Excel (.xlsx)")}</button>
               </div>
             </div>
           </div>
@@ -360,28 +431,66 @@ export function ReportsHubScreen({ sa, setSa, state, staff, onToast }: Props) {
             {/* Attendance Report */}
             <div className="box" style={{ marginBottom: 0 }}>
               <h3 className="h3">{tx("Attendance & Punctuality Report")}</h3>
-              <div className="grid-2" style={{ gap: 8, marginBottom: 10 }}>
-                <div className="kpi-card"><div className="kpi-label">{tx("Present")}</div><div className="kpi-num">{presentCount}</div></div>
-                <div className="kpi-card"><div className="kpi-label">{tx("Late / Absent / EL")}</div><div className="kpi-num">{lateCount} / {absentCount} / {elCount}</div></div>
+              <div className="row-start" data-testid="manager-report-filters" style={{ flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+                <select className="sel" value={isHod && !isHm && staff.role !== "hr" ? staff.dept : mgrDept} disabled={isHod && !isHm && staff.role !== "hr"} onChange={(e) => setMgrDept(e.target.value)}>
+                  {(isHod && !isHm && staff.role !== "hr" ? [staff.dept] : ["All", "Housekeeping", "Front Office", "Maintenance", "Admin & Finance"]).map((d) => <option key={d} value={d}>{d}</option>)}
+                </select>
+                <select className="sel" value={mgrShift} onChange={(e) => setMgrShift(e.target.value)}>
+                  <option value="All">{tx("All shifts")}</option>
+                  {Array.from(new Set(sa.people.map((p) => p.shift).filter(Boolean))).map((s) => <option key={s} value={s}>{s}</option>)}
+                </select>
+                <select className="sel" value={mgrStaff} onChange={(e) => setMgrStaff(e.target.value)}>
+                  <option value="All">{tx("All staff")}</option>
+                  {sa.people.map((p) => <option key={p.id} value={p.id}>{displayName(p)}</option>)}
+                </select>
               </div>
-              <div className="tbl-wrap">
-                <table className="tbl">
-                  <thead><tr><th>{tx("Staff")}</th><th>{tx("Dept")}</th><th>{tx("Status")}</th><th>{tx("OT")}</th></tr></thead>
-                  <tbody>
-                    {sa.people.filter((p) => isHm || staff.role === "hr" || p.dept === staff.dept).slice(0, 8).map((p) => {
-                      const otHrs = sa.ots.filter((o) => o.staffId === p.id && o.status === "approved").reduce((a, b) => a + b.hours, 0);
-                      return (
-                        <tr key={p.id}>
-                          <td><strong>{displayName(p)}</strong></td>
-                          <td>{tx(p.dept)}</td>
-                          <td><span className={"pill " + (p.status === "Present" ? "p-green" : p.status === "Late" ? "p-amber" : "p-red")}>{tx(p.status)}{p.lateMin ? " +" + p.lateMin + "m" : ""}</span></td>
-                          <td>{otHrs}h</td>
-                        </tr>
-);
-                    })}
-                  </tbody>
-                </table>
-              </div>
+              {(() => {
+                const lockedDept = isHod && !isHm && staff.role !== "hr" ? staff.dept : mgrDept;
+                const matched = sa.people.filter((p) => (lockedDept === "All" || p.dept === lockedDept) && (mgrShift === "All" || p.shift === mgrShift) && (mgrStaff === "All" || p.id === mgrStaff) && (isHm || staff.role === "hr" || p.dept === staff.dept));
+                const scored = matched.map((p) => {
+                  const recs = (sa.dailyLedger || []).filter((r) => r.staffId === p.id && r.date >= from && r.date <= to);
+                  const absentDays = recs.filter((r) => r.status === "Absent").length;
+                  const lateDays = recs.filter((r) => r.status === "Late" || (r.lateMin || 0) > 0).length;
+                  const presentDays = recs.filter((r) => r.status === "Present" || r.status === "Late").length;
+                  const otHrs = sa.ots.filter((o) => o.staffId === p.id && o.status === "approved" && !o.registerVoid && o.date >= from && o.date <= to).reduce((a, b) => a + b.hours, 0);
+                  return { p, absentDays, lateDays, presentDays, otHrs };
+                });
+                const byDept = Array.from(new Set(scored.map((s) => s.p.dept))).map((d) => ({ d, n: scored.filter((s) => s.p.dept === d).length, absent: scored.filter((s) => s.p.dept === d).reduce((a, s) => a + s.absentDays, 0) }));
+                const mostAbsent = [...scored].sort((a, b) => b.absentDays - a.absentDays)[0];
+                const mostLate = [...scored].sort((a, b) => b.lateDays - a.lateDays)[0];
+                const topPerformer = [...scored].sort((a, b) => b.presentDays - a.presentDays || a.lateDays - b.lateDays)[0];
+                const mostOt = [...scored].sort((a, b) => b.otHrs - a.otHrs)[0];
+                return (
+                  <>
+                    <div className="grid-2" style={{ gap: 8, marginBottom: 10 }}>
+                      <div className="kpi-card"><div className="kpi-label">{tx("Present")}</div><div className="kpi-num">{matched.filter((p) => p.status === "Present").length}</div></div>
+                      <div className="kpi-card"><div className="kpi-label">{tx("Late / Absent / EL")}</div><div className="kpi-num">{matched.filter((p) => p.status === "Late").length} / {matched.filter((p) => p.status === "Absent").length} / {matched.filter((p) => p.status === "Emergency Leave").length}</div></div>
+                    </div>
+                    <div className="box soft" data-testid="manager-leaderboards" style={{ marginBottom: 8 }}>
+                      <div className="small"><strong>{tx("By department")}:</strong> {byDept.map((x) => x.d + " (" + x.n + ")").join(" · ") || "—"}</div>
+                      <div className="small"><strong>{tx("Most absent")}:</strong> {mostAbsent ? displayName(mostAbsent.p) + " · " + mostAbsent.absentDays : "—"}</div>
+                      <div className="small"><strong>{tx("Most late")}:</strong> {mostLate ? displayName(mostLate.p) + " · " + mostLate.lateDays : "—"}</div>
+                      <div className="small"><strong>{tx("Top performer")}:</strong> {topPerformer ? displayName(topPerformer.p) : "—"}</div>
+                      <div className="small"><strong>{tx("Most OT")}:</strong> {mostOt ? displayName(mostOt.p) + " · " + mostOt.otHrs + "h" : "—"}</div>
+                    </div>
+                    <div className="tbl-wrap">
+                      <table className="tbl">
+                        <thead><tr><th>{tx("Staff")}</th><th>{tx("Dept")}</th><th>{tx("Status")}</th><th>{tx("OT")}</th></tr></thead>
+                        <tbody>
+                          {scored.map(({ p, otHrs }) => (
+                            <tr key={p.id}>
+                              <td><strong>{displayName(p)}</strong></td>
+                              <td>{tx(p.dept)}</td>
+                              <td><span className={"pill " + (p.status === "Present" ? "p-green" : p.status === "Late" ? "p-amber" : "p-red")}>{tx(p.status)}{p.lateMin ? " +" + p.lateMin + "m" : ""}</span></td>
+                              <td>{otHrs}h</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                );
+              })()}
             </div>
 
             {/* HK Performance Report */}
@@ -477,6 +586,29 @@ export function ReportsHubScreen({ sa, setSa, state, staff, onToast }: Props) {
               );
             })}
           </div>
+          {canPayrollExport && (
+            <div className="box" data-testid="payroll-export">
+              <h3 className="h3">{tx("Payroll Export")}</h3>
+              <div className="small" style={{ marginBottom: 8 }}>{tx("Select a payroll month or custom date range, review pending items, then download a real Excel workbook.")}</div>
+              <div className="row-start" style={{ flexWrap: "wrap", gap: 8 }}>
+                <button className="btn grey sm" onClick={() => { datesEdited.current = false; setRangeMode("salary"); setFrom(salaryPeriod.start); setTo(salaryPeriod.end); }}>{tx("This payroll month")}</button>
+                <button className="btn grey sm" onClick={() => {
+                  const prevDate = salaryPeriod.start;
+                  setRangeMode("custom");
+                  setFrom(prevDate.slice(0, 8) + "01");
+                }}>{tx("Custom dates")}</button>
+              </div>
+              {(() => {
+                const warn = getPreLockWarnings(sa, from, to);
+                return (
+                  <div className="banner-amber" data-testid="payroll-precheck" style={{ marginTop: 8 }}>
+                    <strong>{tx("Pre-export check:")}</strong> {warn.pendingOts} {tx("pending OT request(s),")} {warn.unclosedPunches} {tx("unclosed shift punch(es),")} {warn.pendingLeaves} {tx("pending leave request(s).")}
+                  </div>
+                );
+              })()}
+              <button className="btn blue sm" style={{ marginTop: 8 }} onClick={() => doExport("Excel (.xlsx)")}>{tx("Download Payroll Excel (.xlsx)")}</button>
+            </div>
+          )}
           <div className="box">
             <h3 className="h3">{tx("Operational Hours Export (CSV · Unpaid Leave Flagged)")}</h3>
             <div className="small" style={{ marginBottom: 8 }}>
@@ -575,7 +707,7 @@ export function ReportsHubScreen({ sa, setSa, state, staff, onToast }: Props) {
         );
       })()}
 
-      {tab === "myperf" && <MyPerformanceCard sa={sa} staff={staff} />}
+      {tab === "myperf" && <MyPerformanceCard sa={sa} staff={staff} setSa={setSa} onToast={onToast} />}
 
       {/* Hours Dashboard (Period Worked Hours + OT Hours by Department & Staff) */}
       {tab === "hours" && (() => {
@@ -593,6 +725,9 @@ export function ReportsHubScreen({ sa, setSa, state, staff, onToast }: Props) {
         return (
           <div className="box">
             <h3 className="h3">{tx("Hours Dashboard (Period Worked & OT Hours)")}</h3>
+            <button className="btn outline sm" data-testid="hours-xlsx" style={{ marginBottom: 8 }} onClick={() => {
+              downloadXlsx("hours-dashboard-" + from + ".xlsx", [{ name: "Hours", rows: [["Staff", "Dept", "WorkedHours", "OtApproved", "LateMin", "EarlyOutMin"], ...rows16.map((r) => [shownStaffName(r.name), r.department, verifiedHoursFor(r.staffCode, r.daysWorked), r.normalOtApproved + r.restOtApproved + r.phOtApproved, r.lateMinutes, r.earlyOutMinutes])] }]);
+            }}>{tx("Download Excel (.xlsx)")}</button>
             <div className="grid-2" style={{ marginBottom: 10 }}>
               {depts.map((d) => {
                 const sub = rows16.filter((r) => r.department === d);
@@ -633,6 +768,25 @@ export function ReportsHubScreen({ sa, setSa, state, staff, onToast }: Props) {
           <div className="box">
             <h3 className="h3">{tx("OT Hours Report (1.5x / 2.0x / 3.0x · Approved vs Clocked)")}</h3>
             <div className="small" style={{ marginBottom: 8 }}>{tx("Voided OT Register rows are automatically excluded from all totals.")}</div>
+            <button className="btn outline sm" data-testid="ot-report-xlsx" style={{ marginBottom: 8 }} onClick={() => {
+              const reasonRows = sa.ots.filter((o) => o.status === "approved" && !o.registerVoid && o.date >= from && o.date <= to);
+              const byReason = new Map<string, number>();
+              for (const o of reasonRows) byReason.set(o.reason || tx("No reason"), (byReason.get(o.reason || tx("No reason")) || 0) + o.hours);
+              downloadXlsx("ot-hours-" + from + ".xlsx", [
+                { name: "OT Hours", rows: [["Staff", "NormalApp", "NormalClk", "RestApp", "RestClk", "PhApp", "PhClk"], ...rows16.map((r) => [shownStaffName(r.name), r.normalOtApproved, r.normalOtClocked, r.restOtApproved, r.restOtClocked, r.phOtApproved, r.phOtClocked])] },
+                { name: "OT by reason", rows: [["Reason", "Hours"], ...Array.from(byReason.entries())] },
+              ]);
+            }}>{tx("Download Excel (.xlsx)")}</button>
+            <div className="box soft" data-testid="ot-reason-breakdown" style={{ marginBottom: 8 }}>
+              <strong>{tx("OT breakdown by reason")}</strong>
+              {(() => {
+                const reasonRows = sa.ots.filter((o) => o.status === "approved" && !o.registerVoid && o.date >= from && o.date <= to);
+                const byReason = new Map<string, number>();
+                for (const o of reasonRows) byReason.set(o.reason || tx("No reason"), (byReason.get(o.reason || tx("No reason")) || 0) + o.hours);
+                if (byReason.size === 0) return <div className="small">{tx("No approved OT in this range.")}</div>;
+                return Array.from(byReason.entries()).map(([reason, hours]) => <div key={reason} className="small">{reason}: {hours}h</div>);
+              })()}
+            </div>
             <div className="tbl-wrap">
               <table className="tbl">
                 <thead>
@@ -700,6 +854,9 @@ export function AuditLogScreen({ sa, staff }: { sa: StaffAppState; staff: StaffP
             ? tx("Immutable trail across Attendance, Leave, OT, Housekeeping, Inventory, Reports & Admin Settings.")
             : "" + tx("Department-scoped Audit Log for") + " " + staff.dept + " " + tx("HOD (private leave-mc/ paths from other departments hidden).") + ""}
         </div>
+        <button className="btn outline sm" data-testid="audit-xlsx" style={{ marginBottom: 8 }} onClick={() => {
+          downloadXlsx("audit-log.xlsx", [{ name: "Audit", rows: [["Module", "Action", "Detail", "By", "Dept", "At"], ...scopedLogs.map((c) => [c.module, c.action, c.detail, c.by, c.dept, c.at])] }]);
+        }}>{tx("Download Excel (.xlsx)")}</button>
         <div className="row-start" style={{ flexWrap: "wrap", gap: 6 }}>
           {mods.map((c) => (
             <button key={c} className={"btn sm " + (modFilter === c ? "blue" : "grey")} onClick={() => setModFilter(c)}>

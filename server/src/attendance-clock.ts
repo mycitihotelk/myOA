@@ -1,6 +1,6 @@
 import { appendAuditLog } from "./audit-log.ts";
 import { getHotelWifi, matchesHotelIp } from "./hotel-wifi.ts";
-import { addDays, ApiError, isValidHhMm, klDateTimeToUtc, klParts, type SqlDatabase } from "./db.ts";
+import { addDays, ApiError, isValidHhMm, isValidIsoDate, klDateTimeToUtc, klParts, type SqlDatabase } from "./db.ts";
 import { canAccessDepartment, canEditAttendance, canViewClockFailures, isNonStaff } from "./rbac.ts";
 import { assertDateNotLocked, isDateLocked, resolveEffectiveDay, type ShiftRow } from "./rosters.ts";
 import { defaultOpsScope, omitTenantId, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
@@ -838,6 +838,123 @@ export async function manualAdjustAttendance(
 
   const updated = await sql.queryOne<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ? AND tenant_id = ?", [ledgerId, scope.tenantId]);
   if (!updated) throw new Error("Failed to read updated ledger");
+  return omitTenantId(updated as unknown as Record<string, unknown>) as unknown as LedgerRow;
+}
+
+export async function correctAttendance(
+  db: SqlDatabase,
+  actor: SessionUser,
+  input: {
+    uid: string;
+    workDate: string;
+    clockInTime?: string;
+    clockOutTime?: string;
+    markPresent?: boolean;
+    excuseLate?: boolean;
+    reason: string;
+  },
+  now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
+): Promise<LedgerRow> {
+  if (!canEditAttendance(actor)) {
+    throw new ApiError(403, "FORBIDDEN", "Only HOD, HR, HM, Admin, or Superuser can edit attendance.");
+  }
+  const reason = input.reason?.trim() ?? "";
+  if (!reason) throw new ApiError(400, "REASON_REQUIRED", "A mandatory reason is required to correct attendance.");
+  if (!isValidIsoDate(input.workDate)) throw new ApiError(400, "INVALID_DATE", "workDate must be YYYY-MM-DD.");
+  const targetUser = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [input.uid]);
+  if (!targetUser) throw new ApiError(404, "USER_NOT_FOUND", "Staff member not found.");
+  if (isNonStaff(targetUser.role)) throw new ApiError(400, "NON_STAFF_USER", "Admin and Superuser accounts have no attendance register.");
+  if (targetUser.uid === actor.uid) throw new ApiError(403, "SELF_ADJUST_FORBIDDEN", "You cannot adjust your own attendance record.");
+  if (!canAccessDepartment(actor, targetUser.department)) {
+    throw new ApiError(403, "FORBIDDEN_DEPT", "Cannot adjust attendance for another department.");
+  }
+  await assertDateNotLocked(db, input.workDate, scope);
+  const sql = sqlFromScope(db, scope);
+  let row = await sql.queryOne<LedgerRow>(
+    "SELECT * FROM attendance_daily_ledger WHERE tenant_id = ? AND uid = ? AND work_date = ?",
+    [scope.tenantId, input.uid, input.workDate],
+  );
+  const resolved = await resolveEffectiveDay(db, targetUser, input.workDate, false, undefined, scope);
+  const shift = resolved.shiftCode
+    ? await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, resolved.shiftCode])
+    : null;
+  const nowIso = now.toISOString();
+  if (!row) {
+    const id = crypto.randomUUID();
+    const dayType = resolved.dayType === "NS" ? "W" : resolved.dayType;
+    await sql.execute(
+      `INSERT INTO attendance_daily_ledger
+        (id, tenant_id, uid, work_date, day_type, shift_code, shift_start, shift_end, break_minutes, ot_multiplier, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        scope.tenantId,
+        input.uid,
+        input.workDate,
+        dayType === "R" || dayType === "PH" ? dayType : "W",
+        resolved.shiftCode || null,
+        shift?.start_time ?? null,
+        shift?.end_time ?? null,
+        shift?.break_minutes ?? 60,
+        otMultiplierForDayType(dayType),
+        nowIso,
+        nowIso,
+      ],
+    );
+    row = await sql.queryOne<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ? AND tenant_id = ?", [id, scope.tenantId]);
+    if (!row) throw new Error("Failed to create attendance ledger row");
+  }
+  let clockInTime = input.clockInTime ?? row.clock_in_time ?? undefined;
+  let clockOutTime = input.clockOutTime ?? row.clock_out_time ?? undefined;
+  if (input.markPresent) {
+    clockInTime = clockInTime || shift?.start_time || row.shift_start || "08:00";
+    clockOutTime = clockOutTime || shift?.end_time || row.shift_end || "17:00";
+  }
+  if (clockInTime && !isValidHhMm(clockInTime)) throw new ApiError(400, "INVALID_TIME", "clockInTime must be valid HH:MM.");
+  if (clockOutTime && !isValidHhMm(clockOutTime)) throw new ApiError(400, "INVALID_TIME", "clockOutTime must be valid HH:MM.");
+  const lateGrace = await getLateGraceMinutes(db);
+  let lateMinutes = row.late_minutes;
+  const shiftStart = shift?.start_time || row.shift_start;
+  if (clockInTime && shiftStart && (resolved.dayType === "W" || row.day_type === "W")) {
+    const diff = parseHhmmToMinutes(clockInTime) - parseHhmmToMinutes(shiftStart);
+    lateMinutes = diff > lateGrace ? diff : 0;
+  }
+  const excused = input.excuseLate ? 1 : input.markPresent ? 1 : row.excused;
+  if (input.excuseLate || input.markPresent) lateMinutes = 0;
+  const nextInAt = clockInTime ? klDateTimeToUtc(input.workDate, clockInTime).toISOString() : row.clock_in_at;
+  let nextOutAt = row.clock_out_at;
+  if (clockOutTime) {
+    const outDate = clockInTime && clockOutTime < clockInTime ? addDays(input.workDate, 1) : input.workDate;
+    nextOutAt = klDateTimeToUtc(outDate, clockOutTime).toISOString();
+  }
+  let nextHours = row.normal_shift_hours;
+  if (clockInTime && clockOutTime) {
+    const sMin = parseHhmmToMinutes(clockInTime);
+    const eMin = parseHhmmToMinutes(clockOutTime);
+    const rawMin = eMin === sMin ? 0 : (eMin > sMin ? eMin - sMin : 24 * 60 - sMin + eMin);
+    const netMin = Math.max(0, rawMin - (rawMin >= 300 ? row.break_minutes : 0));
+    nextHours = Math.round((netMin / 60) * 100) / 100;
+  }
+  const updatedWrite = await sql.execute(
+    `UPDATE attendance_daily_ledger
+     SET clock_in_at = ?, clock_in_time = ?, clock_out_at = ?, clock_out_time = ?, normal_shift_hours = ?,
+         late_minutes = ?, excused = ?, review_required = 0, adjusted_by = ?, adjusted_reason = ?, version = version + 1, updated_at = ?
+     WHERE id = ? AND tenant_id = ? AND version = ?`,
+    [nextInAt, clockInTime ?? null, nextOutAt, clockOutTime ?? null, nextHours, lateMinutes, excused, actor.uid, reason, nowIso, row.id, scope.tenantId, row.version],
+  );
+  if (updatedWrite.changes !== 1) throw new ApiError(409, "LEDGER_CONFLICT", "Attendance row changed concurrently. Reload and try again.");
+  await appendAuditLog(db, {
+    actorId: actor.uid,
+    actorRole: actor.role,
+    action: input.excuseLate ? "attendance.excuse_late" : input.markPresent ? "attendance.mark_present" : "attendance.correct",
+    entityType: "attendance_daily_ledger",
+    entityId: row.id,
+    details: { uid: input.uid, workDate: input.workDate, clockInTime, clockOutTime, excuseLate: Boolean(input.excuseLate), markPresent: Boolean(input.markPresent), reason },
+    at: nowIso,
+  });
+  const updated = await sql.queryOne<LedgerRow>("SELECT * FROM attendance_daily_ledger WHERE id = ? AND tenant_id = ?", [row.id, scope.tenantId]);
+  if (!updated) throw new Error("Failed to read corrected ledger");
   return omitTenantId(updated as unknown as Record<string, unknown>) as unknown as LedgerRow;
 }
 

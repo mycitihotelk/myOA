@@ -3,6 +3,7 @@ import { verifyAuditChain } from "./audit-log.ts";
 import {
   getAttendanceToday,
   listClockFailures,
+  correctAttendance,
   manualAdjustAttendance,
   recordClockPunch,
   type GeoPayload,
@@ -72,8 +73,11 @@ import {
   nearbyRegularShifts,
   createOtRequest,
   decideOtRequest,
+  deleteOtRegisterRow,
+  editOtRegisterRow,
   listOtRequests,
   submitEmergencyOtPostMidnightEndTime,
+  voidOtRegisterRow,
 } from "./ot.ts";
 import {
   canAccessPerson,
@@ -92,6 +96,8 @@ import {
   getOperationalHoursReport,
   getOtHoursReport,
   getPersonAttendanceRegister,
+  periodKeyFromSearch,
+  resolveRegisterDateRange,
 } from "./reports.ts";
 import {
   bulkAssignRoster,
@@ -463,6 +469,29 @@ export async function handleRequest(
       );
       return json(request, { ledger: updated });
     }
+    if (method === "POST" && path === "/api/attendance/correct") {
+      const body = await readJson<{
+        uid?: string;
+        workDate?: string;
+        clockInTime?: string;
+        clockOutTime?: string;
+        clockIn?: string;
+        clockOut?: string;
+        markPresent?: boolean;
+        excuseLate?: boolean;
+        reason?: string;
+      }>(request);
+      const ledger = await correctAttendance(db, actor, {
+        uid: String(body.uid || ""),
+        workDate: String(body.workDate || ""),
+        clockInTime: body.clockInTime ?? body.clockIn,
+        clockOutTime: body.clockOutTime ?? body.clockOut,
+        markPresent: Boolean(body.markPresent),
+        excuseLate: Boolean(body.excuseLate),
+        reason: String(body.reason || ""),
+      }, now, opsScope);
+      return json(request, { ledger });
+    }
     if (method === "GET" && path === "/api/attendance/failures") {
       return json(request, { failures: await listClockFailures(db, actor, url.searchParams.get("department"), opsScope) });
     }
@@ -608,7 +637,13 @@ export async function handleRequest(
     if (method === "GET" && path === "/api/ot") {
       const status = url.searchParams.get("status") ?? undefined;
       const department = url.searchParams.get("department") ?? undefined;
-      return json(request, { otRequests: await listOtRequests(db, actor, { status, department }, opsScope) });
+      return json(request, { otRequests: await listOtRequests(db, actor, {
+        status,
+        department,
+        uid: url.searchParams.get("uid") ?? undefined,
+        from: url.searchParams.get("from") ?? undefined,
+        to: url.searchParams.get("to") ?? undefined,
+      }, opsScope) });
     }
     if (method === "POST" && path === "/api/ot") {
       const body = await readJson<{
@@ -648,6 +683,22 @@ export async function handleRequest(
       const body = await readJson<{ endTime: string; reason: string }>(request);
       const ot = await submitEmergencyOtPostMidnightEndTime(db, actor, decodeURIComponent(otEmergEndMatch[1]), body, now, opsScope);
       return json(request, { ot });
+    }
+    const otVoidMatch = /^\/api\/ot\/([^/]+)\/void$/.exec(path);
+    if (method === "POST" && otVoidMatch) {
+      const body = await readJson<{ reason?: string }>(request);
+      const ot = await voidOtRegisterRow(db, actor, decodeURIComponent(otVoidMatch[1]), String(body.reason || ""), now, opsScope);
+      return json(request, { ot });
+    }
+    const otIdMatch = /^\/api\/ot\/([^/]+)$/.exec(path);
+    if (method === "PATCH" && otIdMatch) {
+      const body = await readJson<{ startTime?: string; endTime?: string; reason?: string; status?: string; correctionReason?: string }>(request);
+      const ot = await editOtRegisterRow(db, actor, decodeURIComponent(otIdMatch[1]), { ...body, correctionReason: String(body.correctionReason || body.reason || "") }, now, opsScope);
+      return json(request, { ot });
+    }
+    if (method === "DELETE" && otIdMatch) {
+      const body = await readJson<{ reason?: string }>(request).catch(() => ({ reason: url.searchParams.get("reason") || "" }));
+      return json(request, await deleteOtRegisterRow(db, actor, decodeURIComponent(otIdMatch[1]), String(body.reason || url.searchParams.get("reason") || ""), now, opsScope));
     }
 
     // EA 1955 Leave
@@ -989,7 +1040,7 @@ export async function handleRequest(
       return json(request, report);
     }
     if (method === "GET" && path === "/api/reports/monthly") {
-      const periodKey = url.searchParams.get("period") ?? "";
+      const periodKey = periodKeyFromSearch(url.searchParams);
       const department = url.searchParams.get("department") ?? undefined;
       const format = url.searchParams.get("format") ?? "json";
       const report = await getMonthlyOperationalHours(db, actor, periodKey, department, opsScope);
@@ -998,9 +1049,8 @@ export async function handleRequest(
     }
     const registerMatch = /^\/api\/reports\/register\/([^/]+)$/.exec(path);
     if (method === "GET" && registerMatch) {
-      const fromDate = url.searchParams.get("from") ?? "";
-      const toDate = url.searchParams.get("to") ?? "";
-      return json(request, await getPersonAttendanceRegister(db, actor, decodeURIComponent(registerMatch[1]), fromDate, toDate, opsScope));
+      const range = await resolveRegisterDateRange(db, url.searchParams);
+      return json(request, await getPersonAttendanceRegister(db, actor, decodeURIComponent(registerMatch[1]), range.fromDate, range.toDate, opsScope));
     }
     if (method === "GET" && path === "/api/reports/ot") {
       const fromDate = url.searchParams.get("from") ?? "";

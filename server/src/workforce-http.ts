@@ -3,13 +3,13 @@ import { csvResponse, jsonResponse, readJsonObject, requireStaffActor, resolveSq
 import { ApiError } from "./db.ts";
 import { opsScopeFromContext } from "./framework/ops-scope.ts";
 import { createDefaultOpsEventBus } from "./framework/event-bus.ts";
-import { getAttendanceToday, listClockFailures, manualAdjustAttendance, recordClockPunch, type GeoPayload } from "./attendance-clock.ts";
+import { correctAttendance, getAttendanceToday, listClockFailures, manualAdjustAttendance, recordClockPunch, type GeoPayload } from "./attendance-clock.ts";
 import { applyLeave, cancelLeave, decideLeave, getLeaveBalances, listLeaveRequests, type LeaveType } from "./leave.ts";
 import { confirmCarryForward, decideCarryForward, decideLeaveDeletion, getLeaveAdminOverview, requestCarryForward, requestLeaveDeletion, settleNegativeLeave } from "./leave-admin.ts";
-import { clockOtPunch, createOtRequest, decideOtRequest, listOtRequests, nearbyRegularShifts, submitEmergencyOtPostMidnightEndTime } from "./ot.ts";
+import { clockOtPunch, createOtRequest, decideOtRequest, deleteOtRegisterRow, editOtRegisterRow, listOtRequests, nearbyRegularShifts, submitEmergencyOtPostMidnightEndTime, voidOtRegisterRow } from "./ot.ts";
 import { canAccessPerson, canManageRoster, canViewStatutoryLeaveEntitlements } from "./rbac.ts";
 import { getOnDutySnapshot } from "./on-duty.ts";
-import { formatOperationalHoursCsv, getMonthlyOperationalHours, getOperationalHoursReport, getOtHoursReport, getPersonAttendanceRegister } from "./reports.ts";
+import { formatOperationalHoursCsv, getMonthlyOperationalHours, getOperationalHoursReport, getOtHoursReport, getPersonAttendanceRegister, periodKeyFromSearch, resolveRegisterDateRange } from "./reports.ts";
 import { releaseTopUpDutiesForUid, runDispatch } from "./hk-workflow.ts";
 import {
   bulkAssignRoster,
@@ -107,6 +107,31 @@ export function mountWorkforceRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
     };
     const updated = await manualAdjustAttendance(db, actor, decodeURIComponent(c.req.param("id")), { ...body, reason: body.reason ?? "" }, now, scope);
     return jsonResponse(request, { ledger: updated });
+  });
+
+  app.post("/api/attendance/correct", async (c) => {
+    const { db, actor, now, scope, request } = await withActor(c);
+    const body = await readJsonObject(request) as {
+      uid?: string;
+      workDate?: string;
+      clockInTime?: string;
+      clockOutTime?: string;
+      clockIn?: string;
+      clockOut?: string;
+      markPresent?: boolean;
+      excuseLate?: boolean;
+      reason?: string;
+    };
+    const ledger = await correctAttendance(db, actor, {
+      uid: String(body.uid || ""),
+      workDate: String(body.workDate || ""),
+      clockInTime: body.clockInTime ?? body.clockIn,
+      clockOutTime: body.clockOutTime ?? body.clockOut,
+      markPresent: Boolean(body.markPresent),
+      excuseLate: Boolean(body.excuseLate),
+      reason: String(body.reason || ""),
+    }, now, scope);
+    return jsonResponse(request, { ledger });
   });
 
   app.get("/api/attendance/failures", async (c) => {
@@ -228,7 +253,13 @@ export function mountWorkforceRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
   app.get("/api/ot", async (c) => {
     const { db, actor, scope, request } = await withActor(c);
     const url = new URL(request.url);
-    const rows = await listOtRequests(db, actor, { status: url.searchParams.get("status") ?? undefined, department: url.searchParams.get("department") ?? undefined }, scope);
+    const rows = await listOtRequests(db, actor, {
+      status: url.searchParams.get("status") ?? undefined,
+      department: url.searchParams.get("department") ?? undefined,
+      uid: url.searchParams.get("uid") ?? undefined,
+      from: url.searchParams.get("from") ?? undefined,
+      to: url.searchParams.get("to") ?? undefined,
+    }, scope);
     return jsonResponse(request, { otRequests: rows });
   });
   app.post("/api/ot", async (c) => {
@@ -261,6 +292,29 @@ export function mountWorkforceRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
     const { db, actor, now, scope, request } = await withActor(c);
     const body = await readJsonObject(request) as { endTime: string; reason: string };
     return jsonResponse(request, { ot: await submitEmergencyOtPostMidnightEndTime(db, actor, decodeURIComponent(c.req.param("id")), body, now, scope) });
+  });
+  app.patch("/api/ot/:id", async (c) => {
+    const { db, actor, now, scope, request } = await withActor(c);
+    const body = await readJsonObject(request) as { startTime?: string; endTime?: string; reason?: string; status?: string; correctionReason?: string };
+    return jsonResponse(request, { ot: await editOtRegisterRow(db, actor, decodeURIComponent(c.req.param("id")), { ...body, correctionReason: String(body.correctionReason || body.reason || "") }, now, scope) });
+  });
+  app.post("/api/ot/:id/void", async (c) => {
+    const { db, actor, now, scope, request } = await withActor(c);
+    const body = await readJsonObject(request) as { reason?: string };
+    return jsonResponse(request, { ot: await voidOtRegisterRow(db, actor, decodeURIComponent(c.req.param("id")), String(body.reason || ""), now, scope) });
+  });
+  app.delete("/api/ot/:id", async (c) => {
+    const { db, actor, now, scope, request } = await withActor(c);
+    const url = new URL(request.url);
+    let reason = url.searchParams.get("reason") || "";
+    if (!reason && request.headers.get("content-type")?.includes("application/json")) {
+      const body = await readJsonObject(request).catch(() => {
+        console.error("ot.delete_body_unreadable", c.req.param("id"));
+        return {} as Record<string, unknown>;
+      });
+      reason = String(body.reason || "");
+    }
+    return jsonResponse(request, await deleteOtRegisterRow(db, actor, decodeURIComponent(c.req.param("id")), reason, now, scope));
   });
 
   app.get("/api/leave/balances", async (c) => {
@@ -366,14 +420,15 @@ export function mountWorkforceRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
   app.get("/api/reports/monthly", async (c) => {
     const { db, actor, scope, request } = await withActor(c);
     const url = new URL(request.url);
-    const report = await getMonthlyOperationalHours(db, actor, url.searchParams.get("period") ?? "", url.searchParams.get("department") ?? undefined, scope);
+    const report = await getMonthlyOperationalHours(db, actor, periodKeyFromSearch(url.searchParams), url.searchParams.get("department") ?? undefined, scope);
     if ((url.searchParams.get("format") ?? "json") === "csv") return csvResponse(request, formatOperationalHoursCsv(report.rows), report.filename);
     return jsonResponse(request, report);
   });
   app.get("/api/reports/register/:uid", async (c) => {
     const { db, actor, scope, request } = await withActor(c);
     const url = new URL(request.url);
-    return jsonResponse(request, await getPersonAttendanceRegister(db, actor, decodeURIComponent(c.req.param("uid")), url.searchParams.get("from") ?? "", url.searchParams.get("to") ?? "", scope));
+    const range = await resolveRegisterDateRange(db, url.searchParams);
+    return jsonResponse(request, await getPersonAttendanceRegister(db, actor, decodeURIComponent(c.req.param("uid")), range.fromDate, range.toDate, scope));
   });
   app.get("/api/reports/ot", async (c) => {
     const { db, actor, scope, request } = await withActor(c);

@@ -333,6 +333,7 @@ export async function getSettings(db: SqlDatabase): Promise<Record<string, unkno
     hotel_wifi_last_sync_at: null,
     salary_cutoff: { ...DEFAULT_SALARY_CUTOFF },
     ot_cutoff: { ...DEFAULT_OT_CUTOFF },
+    hod_away_uids: [],
   };
   for (const r of rows) {
     try {
@@ -439,6 +440,23 @@ export async function updateSetting(
       if (!value || typeof value !== "object" || Array.isArray(value)) {
         throw new ApiError(400, "INVALID_SETTING", `${key} must be a JSON object.`);
       }
+      break;
+    }
+    case "hod_away_uids": {
+      if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !String(item).trim())) {
+        throw new ApiError(400, "INVALID_SETTING", "hod_away_uids must be an array of HOD user IDs.");
+      }
+      const unique = [...new Set(value.map((item) => String(item).trim()))];
+      for (const uid of unique) {
+        const hod = await db.first<{ uid: string; role: string; active: number }>(
+          "SELECT uid, role, active FROM users WHERE uid = ?",
+          [uid],
+        );
+        if (!hod || hod.role !== "hod" || hod.active !== 1) {
+          throw new ApiError(400, "INVALID_SETTING", "hod_away_uids may only contain active HOD user IDs.");
+        }
+      }
+      value = unique;
       break;
     }
     default:
