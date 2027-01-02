@@ -468,6 +468,7 @@ export interface EffectiveRosterStaff {
   role: string;
   pattern: string;
   defaultShiftCode: string;
+  nickname?: string;
   status: "draft" | "published" | null;
   published?: boolean;
   days: EffectiveRosterDay[];
@@ -507,6 +508,30 @@ export async function apiUpdateHoliday(originalDate: string, input: { date: stri
 
 export async function apiSaveRosterDraft(input: { uid: string; yearMonth: string; days: Record<string, unknown> }): Promise<{ roster: Record<string, unknown> }> {
   return apiReq("/api/rosters/draft", { method: "POST", body: input });
+}
+
+export async function apiSaveAndPublishRosterDay(input: {
+  uid: string;
+  yearMonth: string;
+  date: string;
+  dayType: "W" | "R" | "PH";
+  shiftCode?: string;
+}): Promise<{ publishedCount: number }> {
+  const day: Record<string, unknown> = { dayType: input.dayType };
+  if (input.shiftCode) day.shiftCode = input.shiftCode;
+  await apiSaveRosterDraft({
+    uid: input.uid,
+    yearMonth: input.yearMonth,
+    days: { [input.date]: day },
+  });
+  return apiPublishRoster({ uids: [input.uid], yearMonth: input.yearMonth });
+}
+
+export async function apiUpdateStaffDefaultShift(input: {
+  uid: string;
+  defaultShiftCode: string;
+}): Promise<{ uid: string; defaultShiftCode: string; department: string }> {
+  return apiReq("/api/rosters/staff-default-shift", { method: "POST", body: input });
 }
 
 

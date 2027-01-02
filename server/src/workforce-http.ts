@@ -23,6 +23,7 @@ import {
   publishRoster,
   saveRosterDraft,
   unlockMonthPeriod,
+  updateStaffDefaultShift,
   upsertShift,
   type RosterDayEntry,
 } from "./rosters.ts";
@@ -205,6 +206,13 @@ export function mountWorkforceRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
     const { db, actor, now, scope, request } = await withActor(c);
     const body = await readJsonObject(request) as { uids: string[]; targetWeekStart: string };
     return jsonResponse(request, await copyLastWeekRoster(db, actor, body, now, scope));
+  });
+  app.post("/api/rosters/staff-default-shift", async (c) => {
+    const { db, actor, now, scope, request } = await withActor(c);
+    const raw = await readJsonObject(request);
+    const uid = String(pick(raw, "uid") ?? "");
+    const defaultShiftCode = String(pick(raw, "defaultShiftCode", "default_shift_code") ?? "");
+    return jsonResponse(request, await updateStaffDefaultShift(db, actor, { uid, defaultShiftCode }, now, scope));
   });
   app.post("/api/month-locks", async (c) => {
     const { db, actor, now, scope, request } = await withActor(c);

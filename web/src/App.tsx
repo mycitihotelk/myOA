@@ -175,7 +175,7 @@ const SCREEN_META: Record<ScreenId, { title: string; sub: string }> = {
   shift_builder: { title: "Shift Builder & Leave Advisor", sub: "Shift capacity, dynamic room dispatch & OT" },
   reports: { title: "Reports Hub", sub: "Attendance, HK Performance, CSV/PDF & Excel" },
   audit_log: { title: "Audit Log", sub: "Role & department-scoped immutable audit trail" },
-  settings: { title: "Admin Settings", sub: "9 Guided Setup Wizards & 10-Rule Conflict Validator" },
+  settings: { title: "Admin Settings", sub: "Admin Settings · Guided Setup" },
   other_duties: { title: "Other / Public Area Duties", sub: "Lobby, corridors & shift duties (clock-in required)" },
   alerts: { title: "Notifications & Alerts", sub: "Unified role & department-filtered inbox" },
   holidays: { title: "Malaysia National Holidays", sub: "Set by HR / Admin · same for every staff member" },
@@ -185,7 +185,7 @@ const SCREEN_META: Record<ScreenId, { title: string; sub: string }> = {
   on_duty: { title: "On Duty", sub: "Who is working, including OT" },
   more: { title: "More & Settings", sub: "Inventory, Reports, Audit, Language & Profile" },
   hr_home: { title: "HR Workspace", sub: "Leave, Entitlements & Reports" },
-  admin_hub: { title: "Admin Settings", sub: "9 Guided Setup Wizards & 10-Rule Conflict Validator" },
+  admin_hub: { title: "Admin Settings", sub: "Admin Settings · Guided Setup" },
 };
 
 // Strip stale invite/reset auth params from the address bar so a refresh lands on Sign In.
@@ -1303,6 +1303,19 @@ export function App(){
       tone: "blue",
       onOpen: () => openAttendanceTab("clock"),
     },
+    ...(isHod || isHrRole || isHm || isAdminRole
+      ? [
+          {
+            id: "staff_shifts",
+            screen: "attendance" as ScreenId,
+            title: "Staff Shift Manager",
+            desc: "Assign monthly staff shifts",
+            icon: "calendar" as const,
+            tone: "blue" as const,
+            onOpen: () => openAttendanceTab("staff-shifts"),
+          },
+        ]
+      : []),
     {
       id: "ot",
       screen: "attendance",
@@ -1568,7 +1581,7 @@ export function App(){
             id: "settings",
             screen: "settings" as ScreenId,
             title: "Admin Settings",
-            desc: isEngRole ? "Maintenance Inventory (Admin Mode)" : "11 Guided Wizards & Conflict Validator",
+            desc: isEngRole ? "Maintenance Inventory (Admin Mode)" : "Guided Setup & Validator",
             icon: "settings" as const,
             tone: "purple" as const,
           },
@@ -2089,6 +2102,8 @@ export function App(){
     : screen === "attendance"
     ? attTab === "roster" || attTab === "clock"
       ? { title: "Shift & Roster", sub: "Shift details and monthly roster calendar" }
+      : attTab === "staff-shifts"
+        ? { title: "Staff Shift Manager", sub: "Assign monthly staff shifts" }
       : attTab === "ot"
         ? { title: "Overtime (OT)", sub: "Own OT requests, team OT and OT register" }
         : attTab === "myperf"
@@ -2685,7 +2700,7 @@ export function App(){
                     ? [{ id: "m-aud", screen: "audit_log" as ScreenId, title: tx("Audit Log"), desc: tx("Immutable activity trail"), icon: "search" as const, tone: "slate" as const }]
                     : []),
                   ...(showAdminSettings
-                    ? [{ id: "m-adm", screen: "settings" as ScreenId, title: tx("Admin Settings"), desc: tx("9 Guided Wizards & Validator"), icon: "settings" as const, tone: "purple" as const }]
+                    ? [{ id: "m-adm", screen: "settings" as ScreenId, title: tx("Admin Settings"), desc: tx("Guided Setup & Validator"), icon: "settings" as const, tone: "purple" as const }]
                     : []),
                   ...(!showHkHub && (isHrRole || serverRoles.some((r) => r === "fo_hod" || r === "maint_hod" || r === "accounts_hod" || r === "hr"))
                     ? [{ id: "m-duties", screen: "other_duties" as ScreenId, title: tx("Other / Public Duties"), desc: tx("Public area duties & status"), icon: "clipboard" as const, tone: "slate" as const }]

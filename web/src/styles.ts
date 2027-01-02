@@ -545,6 +545,14 @@ label.btn.photobtn { position: relative; overflow: hidden; }
   vertical-align: middle;
 }
 .tbl tr:last-child td { border-bottom: 0; }
+.staff-shift-grid th.staff-shift-name,
+.staff-shift-grid td.staff-shift-name {
+  position: sticky;
+  left: 0;
+  background: var(--card);
+  z-index: 1;
+}
+.staff-shift-grid td .pill { cursor: pointer; border: 0; }
 table.users-dir-table td.ud-code { white-space: nowrap; }
 table.users-dir-table td.ud-actions .btn, table.users-dir-table td.ud-roles .role-badge, table.users-dir-table td.ud-status .pill { white-space: nowrap; }
 .user-contact-line { color: #64748b; }

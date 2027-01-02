@@ -54,6 +54,7 @@ runSuite("backend", "node", ["--experimental-strip-types", "tests/myoa-backend.t
 runSuite("comments", "node", ["--experimental-strip-types", "tests/comments-1-6.test.mjs"], serverDir);
 runSuite("top-up duty", "node", ["--experimental-strip-types", "tests/topup-duty.test.mjs"], serverDir);
 runSuite("manage-shifts-rbac", "node", ["--experimental-strip-types", "tests/manage-shifts-rbac.test.mjs"], serverDir);
+runSuite("staff-shift-manager", "node", ["--experimental-strip-types", "tests/staff-shift-manager.test.mjs"], serverDir);
 runSuite("cloudflare-test-rig", "node", ["--experimental-strip-types", "tests/cloudflare-test-rig.test.ts"], serverDir);
 runSuite(
   "audit-independent-api",
@@ -78,6 +79,7 @@ runSuite("room photos", "node", ["tests/room-photo-persistence.test.mjs"], repoR
 runSuite("i18n", "node", ["tests/i18n-completeness.test.mjs"], repoRoot);
 runSuite("shift-clock UI and geo", "node", ["--experimental-strip-types", "tests/shift-clock-ui-and-geo.test.mjs"], repoRoot);
 runSuite("manage-shifts UI", "node", ["tests/manage-shifts-ui.test.mjs"], repoRoot);
+runSuite("staff-shift-manager UI", "node", ["tests/staff-shift-manager-ui.test.mjs"], repoRoot);
 runSuite("ot form UI", "node", ["--experimental-strip-types", "tests/ot-form-ui.test.mjs"], repoRoot);
 runSuite("standalone floor top-up", "node", ["tests/floor-topup-standalone.test.mjs"], repoRoot);
 runSuite("cron-worker", "npm", ["test"], path.join(root, "cron-worker"));
