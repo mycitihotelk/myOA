@@ -279,6 +279,7 @@ export interface OtReq {
   registerVoid?: boolean;
   voidReason?: string;
   voidBy?: string;
+  needsPostMidnightEndTime?: boolean;
   adjustedBy?: string;
   adjustedAt?: string;
   adjustReason?: string;
@@ -983,6 +984,7 @@ export interface StaffAppState {
   lastBackupAt?: string;
   laborLawLeave?: LaborLawEntitlements;
   viewerCanActAsHm?: boolean;
+  hodAwayUids?: string[];
   /** Live mode: the signed-in staff member's consolidated AL split. */
   myLeaveSplit?: { uid: string; year: number; currentYear: number; carryForward: number };
   leaveAdminDemo?: import("./leaveAdmin").DemoLeaveAdmin;
@@ -1779,7 +1781,7 @@ export function canEditRegister(role: RoleId, sa: StaffAppState): boolean {
 }
 
 export function canOpenAdminSettings(role: RoleId, _sa: StaffAppState): boolean {
-  return isAdminLikeRole(role) || role === "hm" || role === "engineering";
+  return isAdminLikeRole(role) || role === "hm" || role === "hr" || isDeptHod(role);
 }
 
 export function canViewPerformance(role: RoleId, sa: StaffAppState): boolean {

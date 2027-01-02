@@ -2,8 +2,14 @@ import React, { useEffect, useState } from "react";
 import { apiClock, apiAdjustAttendance,
   apiChangePassword,
   apiClockOt,
+  apiCorrectAttendance,
+  apiDeleteOt,
+  apiEditOt,
+  apiGetRegisterReport,
+  apiListOt,
   apiMonthLock,
-  apiMonthUnlock, apiCreateOt, apiDecideOt, apiGetEffectiveRoster, apiPublishRoster, apiSaveRosterDraft, getApiBase, isLiveServerMode, leaveTypeToServer } from "../apiClient";
+  apiMonthUnlock, apiCreateOt, apiDecideOt, apiGetEffectiveRoster, apiPublishRoster, apiSaveRosterDraft, apiSubmitEmergencyOtEnd, apiVoidOt, getApiBase, isLiveServerMode, leaveTypeToServer } from "../apiClient";
+import { payrollMonthForDate } from "../payrollCutoff";
 
 import { DeptName, StaffProfile, displayName, shownStaffName } from "../types";
 import {
@@ -441,6 +447,9 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, onEndShift
   };
   const [clockErr, setClockErr] = useState<string>("");
   const [newPwd, setNewPwd] = useState("");
+  const [eotEndTime, setEotEndTime] = useState("01:00");
+  const [eotEndReason, setEotEndReason] = useState("");
+  const [eotEndBusy, setEotEndBusy] = useState(false);
 
   if (isNonStaffRole(staff.role)) {
     return (
@@ -483,6 +492,7 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, onEndShift
 
   const myOts = settleOts(sa.ots).filter((o) => o.staffId === id && !o.registerVoid && o.status !== "rejected" && o.status !== "cancelled" && !o.otClockOut);
   const openOt = myOts.find((o) => o.otClockIn);
+  const overnightEot = sa.ots.find((o) => o.staffId === id && o.otType === "emergency" && o.otClockIn && !o.otClockOut && (o.needsPostMidnightEndTime || o.date < todayKl));
   const candidates = myOts
     .filter((o) => !o.otClockIn && (o.status === "approved" || o.otType === "emergency"))
     .filter((o) => o.date === addIsoDays(todayKl, -1) || o.date === todayKl || o.date === addIsoDays(todayKl, 1))
@@ -699,6 +709,49 @@ export function ClockCard({ sa, setSa, staff, onToast, online = true, onEndShift
           {tx("Clock In for")} {upcomingOt.o.otType === "emergency" ? tx("EOT") : tx("OT")} ({fmtClock(upcomingOt.o.start)}–{fmtClock(upcomingOt.o.end)}{tx(") opens at")} {fmtKlMs(opensOf(upcomingOt))}.
         </div>
       )}
+      {overnightEot && (
+        <div className="box amber" data-testid="enter-ot-end" style={{ marginTop: 10 }}>
+          <strong>{tx("Enter OT End")}</strong>
+          <div className="small" style={{ marginTop: 4 }}>{tx("Emergency OT from")} {overnightEot.date} {tx("is still open after midnight. Enter the actual end time.")}</div>
+          <div className="grid-2" style={{ marginTop: 6 }}>
+            <input className="inp" type="time" value={eotEndTime} onChange={(e) => setEotEndTime(e.target.value)} />
+            <input className="inp" placeholder={tx("Required reason for OT end time...")} value={eotEndReason} onChange={(e) => setEotEndReason(e.target.value)} />
+          </div>
+          <button
+            className="btn blue sm"
+            style={{ marginTop: 6 }}
+            disabled={eotEndBusy}
+            onClick={async () => {
+              if (!eotEndReason.trim()) { onToast(tx("A mandatory reason is required for post-midnight emergency OT end time.")); return; }
+              setEotEndBusy(true);
+              try {
+                if (isLiveServerMode()) {
+                  const res = await apiSubmitEmergencyOtEnd(overnightEot.id, eotEndTime, eotEndReason.trim());
+                  if (!res?.ot) throw new Error("Server did not return the updated OT row.");
+                  setSa((p) => ({
+                    ...p,
+                    ots: p.ots.map((x) => x.id === overnightEot.id ? { ...x, otClockOut: String(res.ot.ot_clock_out_time || eotEndTime), end: String(res.ot.end_time || eotEndTime), needsPostMidnightEndTime: false } : x),
+                  }));
+                } else {
+                  setSa((p) => ({
+                    ...p,
+                    ots: p.ots.map((x) => x.id === overnightEot.id ? { ...x, otClockOut: eotEndTime, end: eotEndTime, needsPostMidnightEndTime: false } : x),
+                  }));
+                }
+                setEotEndReason("");
+                onToast(tx("Saved emergency OT end time."));
+              } catch (err) {
+                console.error("ot.emergency_end_failed", err instanceof Error ? err.message : String(err));
+                onToast(err instanceof Error ? err.message : tx("Could not save emergency OT end time."));
+              } finally {
+                setEotEndBusy(false);
+              }
+            }}
+          >
+            {tx("Save OT End Time")}
+          </button>
+        </div>
+      )}
 
       {preview ? (
         <div className="clock-preview" style={{ marginTop: 10 }}>
@@ -805,6 +858,17 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
   const [regReason, setRegReason] = useState("");
   const [voidId, setVoidId] = useState<string | null>(null);
   const [voidReason, setVoidReason] = useState("");
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [deleteReason, setDeleteReason] = useState("");
+  const [otPersonFilter, setOtPersonFilter] = useState("All");
+  const [otFrom, setOtFrom] = useState("");
+  const [otTo, setOtTo] = useState("");
+  const [coverComment, setCoverComment] = useState<Record<string, string>>({});
+  const canAdminDeleteOt = staff.role === "admin" || staff.role === "superuser";
+  const hodAwayUids = sa.hodAwayUids || [];
+  const awayHodDepts = new Set(
+    sa.people.filter((p) => p.role === "hod" && hodAwayUids.includes(p.id)).map((p) => p.dept),
+  );
   useEffect(() => {
     setOtTab(canSeeTeamTab ? "team" : "apply");
   }, [staff.role, isPersonal, canSeeTeamTab]);
@@ -878,7 +942,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
     ? ots.filter((o) => {
         if (o.hmRule) return false; // HOD-assigned team OT uses the 4-hr HM Ack/Reject bar in Unified Records
         if (isHm) return o.status === "pending_manager" || o.status === "pending_hod";
-        if (isHod) return o.status === "pending_hod" && o.dept === staff.dept && o.staffId !== meId;
+        if (isHod) return o.status === "pending_hod" && o.staffId !== meId && (o.dept === staff.dept || awayHodDepts.has(o.dept));
         return false;
       })
     : [];
@@ -1104,19 +1168,25 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
       return;
     }
     if (decision === "approve" && blockedByShift(o)) return;
+    const coveringAway = isHod && o.dept !== staff.dept && awayHodDepts.has(o.dept);
+    if (!isHm && o.dept !== staff.dept && !coveringAway) {
+      onToast("Blocked: HOD can only approve OT requests for " + staff.dept + ".");
+      return;
+    }
+    const cover = (coverComment[id] || "").trim();
+    if (coveringAway && !cover) {
+      onToast(tx("A mandatory cover comment is required when the department HOD is away."));
+      return;
+    }
+    const comment = (rejectText[id] || "").trim();
     if (isLiveServerMode()) {
       try {
-        await apiDecideOt(id, decision);
+        await apiDecideOt(id, decision, decision === "reject" ? comment : cover);
       } catch (err) {
         onToast(err instanceof Error ? err.message : "Failed to " + decision + " OT on server.");
         return;
       }
     }
-    if (!isHm && o.dept !== staff.dept) {
-      onToast("Blocked: HOD can only approve OT requests for " + staff.dept + ".");
-      return;
-    }
-    const comment = (rejectText[id] || "").trim();
     if (decision === "reject" && !comment) {
       onToast("A rejection reason is required.");
       return;
@@ -1488,7 +1558,52 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
     onToast("WhatsApp reminder link prepared for " + shownStaffName(o.name, o.staffId) + "'s pending OT.");
   };
 
-  const saveOtRegisterClock = (id: string) => {
+  const reloadOtFromServer = async () => {
+    if (!isLiveServerMode()) return;
+    const listed = await apiListOt({
+      uid: otPersonFilter !== "All" ? otPersonFilter : undefined,
+      from: otFrom || undefined,
+      to: otTo || undefined,
+    });
+    if (!Array.isArray(listed.otRequests)) throw new Error("OT list response was empty.");
+    setSa((p) => ({
+      ...p,
+      ots: listed.otRequests.map((o) => {
+        const existing = p.ots.find((x) => x.id === String(o.id));
+        const flags = (() => { try { const parsed = JSON.parse(String(o.ot_flags_json || "[]")); return Array.isArray(parsed) ? parsed.map(String) : []; } catch { return []; } })();
+        return {
+          ...(existing || {
+            id: String(o.id),
+            staffId: String(o.uid),
+            name: String(o.staff_name || ""),
+            dept: (String(o.department || staff.dept) as OtReq["dept"]),
+            date: String(o.work_date || ""),
+            start: String(o.start_time || ""),
+            end: String(o.end_time || ""),
+            hours: Math.round((Number(o.requested_minutes || 0) / 60) * 100) / 100,
+            reason: String(o.reason || ""),
+            source: "OT Tab" as const,
+            createdBy: String(o.created_by || ""),
+            createdByRole: "hod" as const,
+            createdAtMs: Date.parse(String(o.created_at || "")) || Date.now(),
+            startMs: Date.now(),
+            hmAutoApproveAtMs: null,
+            hmAutoApproved: String(o.status) === "auto_approved",
+            hmAck: null,
+            status: (String(o.status) === "approved" || String(o.status) === "auto_approved" ? "approved" : String(o.status) === "rejected" ? "rejected" : String(o.status) === "cancelled" ? "cancelled" : String(o.status) === "pending_hod" ? "pending_hod" : "pending_manager") as OtReq["status"],
+          }),
+          start: String(o.start_time || existing?.start || ""),
+          end: String(o.end_time || existing?.end || ""),
+          otClockIn: o.ot_clock_in_time ? String(o.ot_clock_in_time) : existing?.otClockIn,
+          otClockOut: o.ot_clock_out_time ? String(o.ot_clock_out_time) : existing?.otClockOut,
+          registerVoid: flags.includes("register_void"),
+          voidReason: o.cancel_reason ? String(o.cancel_reason) : existing?.voidReason,
+        };
+      }),
+    }));
+  };
+
+  const saveOtRegisterClock = async (id: string) => {
     const o = sa.ots.find((x) => x.id === id);
     if (!o) return;
     if (isDateInLockedPeriod(o.date, o.date, sa.monthLock)) {
@@ -1500,9 +1615,24 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
       return;
     }
     const cm = countedOtMinutes(Math.round(o.hours * 60), regIn, regOut, { start: o.start, end: o.end }, sa.v33Policy.roundOtTo10);
+    try {
+      if (isLiveServerMode()) {
+        const res = await apiEditOt(id, { startTime: regIn, endTime: regOut, correctionReason: regReason.trim() });
+        if (!res?.ot) throw new Error("Server did not return the edited OT row.");
+        await reloadOtFromServer();
+      } else {
+        setSa((p) => ({
+          ...p,
+          ots: p.ots.map((x) => (x.id === id ? { ...x, otClockIn: regIn, otClockOut: regOut, start: regIn, end: regOut, countedMinutes: cm } : x)),
+        }));
+      }
+    } catch (err) {
+      console.error("ot.register_edit_failed", err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : "Could not save OT Register edit.");
+      return;
+    }
     setSa((p) => ({
       ...p,
-      ots: p.ots.map((x) => (x.id === id ? { ...x, otClockIn: regIn, otClockOut: regOut, countedMinutes: cm } : x)),
       auditLogs: [{ id: "aud-" + Date.now(), module: "OT", action: "OT Register Clock Edited", detail: shownStaffName(o.name, o.staffId) + " (" + o.date + ") clock " + regIn + "–" + regOut + " → counted " + cm + "m (" + regReason.trim() + ")", by: staff.shortLabel, dept: staff.dept, at: nowShortTime() }, ...p.auditLogs],
     }));
     setRegEditId(null);
@@ -1510,7 +1640,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
     onToast("Updated OT clock times — counted " + cm + " min (window-capped).");
   };
 
-  const voidOtRegisterRow = (id: string) => {
+  const voidOtRegisterRow = async (id: string) => {
     const o = sa.ots.find((x) => x.id === id);
     if (!o) return;
     if (isDateInLockedPeriod(o.date, o.date, sa.monthLock)) {
@@ -1521,14 +1651,58 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
       onToast("A reason is required to void an OT Register row.");
       return;
     }
+    try {
+      if (isLiveServerMode()) {
+        const res = await apiVoidOt(id, voidReason.trim());
+        if (!res?.ot) throw new Error("Server did not return the voided OT row.");
+        await reloadOtFromServer();
+      } else {
+        setSa((p) => ({
+          ...p,
+          ots: p.ots.map((x) => (x.id === id ? { ...x, registerVoid: true, voidReason: voidReason.trim(), voidBy: staff.shortLabel } : x)),
+        }));
+      }
+    } catch (err) {
+      console.error("ot.register_void_failed", err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : "Could not void OT Register row.");
+      return;
+    }
     setSa((p) => ({
       ...p,
-      ots: p.ots.map((x) => (x.id === id ? { ...x, registerVoid: true, voidReason: voidReason.trim(), voidBy: staff.shortLabel } : x)),
       auditLogs: [{ id: "aud-" + Date.now(), module: "OT", action: "OT Register Row Voided", detail: shownStaffName(o.name, o.staffId) + " (" + o.date + " " + o.hours + "h) voided — excluded from Operational Hours: " + voidReason.trim(), by: staff.shortLabel, dept: staff.dept, at: nowShortTime() }, ...p.auditLogs],
     }));
     setVoidId(null);
     setVoidReason("");
     onToast("Voided OT row for " + shownStaffName(o.name, o.staffId) + " (kept for audit, excluded from Operational Hours).");
+  };
+
+  const deleteOtRegisterRowUi = async (id: string) => {
+    const o = sa.ots.find((x) => x.id === id);
+    if (!o) return;
+    if (!canAdminDeleteOt) {
+      onToast(tx("Only Admin or Superuser can delete an OT Register row."));
+      return;
+    }
+    if (!deleteReason.trim()) {
+      onToast(tx("A reason is required to delete an OT Register row."));
+      return;
+    }
+    try {
+      if (isLiveServerMode()) {
+        const res = await apiDeleteOt(id, deleteReason.trim());
+        if (!res?.deleted) throw new Error("Server did not confirm OT deletion.");
+        await reloadOtFromServer();
+      } else {
+        setSa((p) => ({ ...p, ots: p.ots.filter((x) => x.id !== id) }));
+      }
+    } catch (err) {
+      console.error("ot.register_delete_failed", err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : "Could not delete OT Register row.");
+      return;
+    }
+    setDeleteId(null);
+    setDeleteReason("");
+    onToast(tx("Deleted OT Register row."));
   };
 
   const renderOtBadges = (o: OtReq) => {
@@ -1800,6 +1974,9 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
                         <button className="btn green sm" onClick={() => reviewStaffOt(o.id, "approve")}>
                           {isHm ? tx("Approve (Final)") : tx("Approve (Step 1 → HM)")}
                         </button>
+                        {isHod && o.dept !== staff.dept && awayHodDepts.has(o.dept) && (
+                          <input className="inp" data-testid="hod-cover-comment" placeholder={tx("Required cover comment while HOD is away...")} value={coverComment[o.id] || ""} onChange={(e) => setCoverComment({ ...coverComment, [o.id]: e.target.value })} />
+                        )}
                         <button className="btn outline sm" onClick={() => { setAdjustId(adjustId === o.id ? null : o.id); setAdjustHrs(o.hours); setAdjustReason(""); }}>
                           {tx("Adjust Hours")}
                         </button>
@@ -1998,7 +2175,20 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
             {tx("Counted OT minutes are strictly capped inside the approved OT window (clocks outside add 0m).")}
             {sa.v33Policy.roundOtTo10 ? " " + tx("10-minute rounding is ON.") + "" : " " + tx("10-minute rounding is OFF.") + ""} {tx("Voided rows remain visible for audit and are excluded from Operational Hours.")}
           </div>
-          {visibleOts.filter((o) => o.status === "approved").map((o) => {
+          <div className="row-start" data-testid="ot-register-filters" style={{ flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+            <select className="sel" value={otPersonFilter} onChange={(e) => setOtPersonFilter(e.target.value)}>
+              <option value="All">{tx("All staff")}</option>
+              {sa.people.map((p) => <option key={p.id} value={p.id}>{displayName(p)}</option>)}
+            </select>
+            <input className="inp" type="date" value={otFrom} onChange={(e) => setOtFrom(e.target.value)} />
+            <input className="inp" type="date" value={otTo} onChange={(e) => setOtTo(e.target.value)} />
+            <button className="btn grey sm" onClick={() => {
+              setOtFrom(sa.monthLock.periodStart || "");
+              setOtTo(sa.monthLock.periodEnd || "");
+            }}>{tx("Payroll period")}</button>
+            <button className="btn blue sm" onClick={() => { void reloadOtFromServer().catch((err) => { console.error("ot.register_reload_failed", err instanceof Error ? err.message : String(err)); onToast(err instanceof Error ? err.message : tx("Could not reload OT Register.")); }); }}>{tx("Apply filters")}</button>
+          </div>
+          {visibleOts.filter((o) => o.status === "approved" && (otPersonFilter === "All" || o.staffId === otPersonFilter) && (!otFrom || o.date >= otFrom) && (!otTo || o.date <= otTo)).map((o) => {
             const cMin = o.countedMinutes != null
               ? o.countedMinutes
               : o.otClockIn && o.otClockOut
@@ -2019,6 +2209,7 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
                     <div className="row-start" style={{ gap: 4, flexWrap: "wrap" }}>
                       <button className="btn outline sm" onClick={() => { setRegEditId(regEditId === o.id ? null : o.id); setRegIn(o.otClockIn || o.start); setRegOut(o.otClockOut || o.end); setRegReason(""); }}>{tx("Edit Clock")}</button>
                       <button className="btn red sm" onClick={() => { setVoidId(voidId === o.id ? null : o.id); setVoidReason(""); }}>{tx("Void Row")}</button>
+                      {canAdminDeleteOt && <button className="btn red sm" data-testid="ot-admin-delete" onClick={() => { setDeleteId(deleteId === o.id ? null : o.id); setDeleteReason(""); }}>{tx("Delete")}</button>}
                     </div>
                   )}
                 </div>
@@ -2029,13 +2220,19 @@ export function OtPanel({ sa, setSa, staff, onToast, viewMode = "manager" }: P &
                       <input className="inp" type="time" value={regOut} onChange={(e) => setRegOut(e.target.value)} />
                     </div>
                     <input className="inp" style={{ marginTop: 6 }} placeholder={tx("Required audit reason...")} value={regReason} onChange={(e) => setRegReason(e.target.value)} />
-                    <button className="btn blue sm" style={{ marginTop: 6 }} onClick={() => saveOtRegisterClock(o.id)}>{tx("Save Clock Times")}</button>
+                    <button className="btn blue sm" style={{ marginTop: 6 }} onClick={() => { void saveOtRegisterClock(o.id); }}>{tx("Save Clock Times")}</button>
                   </div>
                 )}
                 {voidId === o.id && (
                   <div style={{ marginTop: 6 }}>
                     <input className="inp" placeholder={tx("Required reason to void OT row...")} value={voidReason} onChange={(e) => setVoidReason(e.target.value)} />
-                    <button className="btn red sm" style={{ marginTop: 6 }} onClick={() => voidOtRegisterRow(o.id)}>{tx("Confirm Void")}</button>
+                    <button className="btn red sm" style={{ marginTop: 6 }} onClick={() => { void voidOtRegisterRow(o.id); }}>{tx("Confirm Void")}</button>
+                  </div>
+                )}
+                {deleteId === o.id && (
+                  <div style={{ marginTop: 6 }}>
+                    <input className="inp" placeholder={tx("Required reason to delete OT row...")} value={deleteReason} onChange={(e) => setDeleteReason(e.target.value)} />
+                    <button className="btn red sm" style={{ marginTop: 6 }} onClick={() => { void deleteOtRegisterRowUi(o.id); }}>{tx("Confirm Delete")}</button>
                   </div>
                 )}
               </div>
@@ -2369,6 +2566,105 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
   const [editOut, setEditOut] = useState("16:30");
   const [editReason, setEditReason] = useState("");
   const [drillId, setDrillId] = useState(() => (isLiveServerMode() ? "" : "att-0008"));
+  const todayRegister = isLiveServerMode() ? klDateOffset(0) : "2026-12-20";
+  const [registerDate, setRegisterDate] = useState(todayRegister);
+  const [registerPeriod, setRegisterPeriod] = useState(() => payrollMonthForDate(todayRegister, sa.salaryCutoff).key);
+  const [excuseReason, setExcuseReason] = useState("");
+  const [excuseId, setExcuseId] = useState<string | null>(null);
+
+  const mergeLedger = (ledger: Record<string, unknown>) => {
+    const uid = String(ledger.uid || "");
+    const date = String(ledger.work_date || registerDate);
+    const lateMin = Number(ledger.late_minutes || 0);
+    const excused = Number(ledger.excused || 0) === 1;
+    setSa((prev) => ({
+      ...prev,
+      people: prev.people.map((x) => (x.id === uid && date === todayRegister ? { ...x, clockIn: ledger.clock_in_time ? String(ledger.clock_in_time) : x.clockIn, clockOut: ledger.clock_out_time ? String(ledger.clock_out_time) : x.clockOut, status: lateMin > 0 && !excused ? "Late" : ledger.clock_in_time ? "Present" : x.status, lateMin: lateMin > 0 && !excused ? lateMin : undefined } : x)),
+      dailyLedger: [
+        ...(prev.dailyLedger || []).filter((x) => !(x.staffId === uid && x.date === date)),
+        {
+          id: String(ledger.id || uid + "-" + date),
+          staffId: uid,
+          date,
+          clockIn: ledger.clock_in_time ? String(ledger.clock_in_time) : undefined,
+          clockOut: ledger.clock_out_time ? String(ledger.clock_out_time) : undefined,
+          status: (lateMin > 0 && !excused ? "Late" : ledger.clock_in_time ? "Present" : "Absent") as "Present" | "Late" | "Absent",
+          lateMin,
+          workedMin: Math.round(Number(ledger.normal_shift_hours || 0) * 60),
+          autoBreakMin: 60,
+        },
+      ],
+    }));
+  };
+
+  const persistRegisterCorrection = async (uid: string, patch: { clockIn?: string; clockOut?: string; markPresent?: boolean; excuseLate?: boolean; reason: string }) => {
+    if (!patch.reason.trim()) {
+      onToast("An audit reason is required.");
+      return false;
+    }
+    if (isLiveServerMode()) {
+      try {
+        const res = await apiCorrectAttendance({ uid, workDate: registerDate, clockIn: patch.clockIn, clockOut: patch.clockOut, markPresent: patch.markPresent, excuseLate: patch.excuseLate, reason: patch.reason.trim() });
+        if (!res?.ledger) throw new Error("Server did not return the corrected attendance row.");
+        mergeLedger(res.ledger);
+        const refreshed = await apiGetRegisterReport(uid, registerPeriod);
+        const entries = Array.isArray(refreshed.ledgers) ? refreshed.ledgers : Array.isArray(refreshed.entries) ? refreshed.entries : [];
+        if (entries.length === 0) console.error("register.refresh_empty", uid, registerPeriod);
+        setSa((prev) => ({
+          ...prev,
+          dailyLedger: [
+            ...(prev.dailyLedger || []).filter((x) => x.staffId !== uid),
+            ...entries.map((r) => ({
+              id: String(r.id || uid + "-" + r.work_date),
+              staffId: uid,
+              date: String(r.work_date || ""),
+              clockIn: r.clock_in_time ? String(r.clock_in_time) : undefined,
+              clockOut: r.clock_out_time ? String(r.clock_out_time) : undefined,
+              status: (Number(r.late_minutes || 0) > 0 && Number(r.excused || 0) !== 1 ? "Late" : r.clock_in_time ? "Present" : "Absent") as "Present" | "Late" | "Absent",
+              lateMin: Number(r.late_minutes || 0),
+              workedMin: Math.round(Number(r.normal_shift_hours || 0) * 60),
+              autoBreakMin: 60,
+            })),
+          ],
+        }));
+      } catch (err) {
+        console.error("attendance.correct_failed", err instanceof Error ? err.message : String(err));
+        onToast(err instanceof Error ? err.message : "Could not save attendance correction.");
+        return false;
+      }
+    }
+    return true;
+  };
+
+  useEffect(() => {
+    if (mode !== "register" || !isLiveServerMode() || !drillId) return;
+    let cancelled = false;
+    apiGetRegisterReport(drillId, registerPeriod).then((res) => {
+      if (cancelled) return;
+      const entries = Array.isArray(res.ledgers) ? res.ledgers : Array.isArray(res.entries) ? res.entries : [];
+      setSa((prev) => ({
+        ...prev,
+        dailyLedger: [
+          ...(prev.dailyLedger || []).filter((x) => x.staffId !== drillId),
+          ...entries.map((r) => ({
+            id: String(r.id || drillId + "-" + r.work_date),
+            staffId: drillId,
+            date: String(r.work_date || ""),
+            clockIn: r.clock_in_time ? String(r.clock_in_time) : undefined,
+            clockOut: r.clock_out_time ? String(r.clock_out_time) : undefined,
+            status: (Number(r.late_minutes || 0) > 0 && Number(r.excused || 0) !== 1 ? "Late" : r.clock_in_time ? "Present" : "Absent") as "Present" | "Late" | "Absent",
+            lateMin: Number(r.late_minutes || 0),
+            workedMin: Math.round(Number(r.normal_shift_hours || 0) * 60),
+            autoBreakMin: 60,
+          })),
+        ],
+      }));
+    }).catch((err) => {
+      console.error("register.drilldown_failed", err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : "Could not load attendance register history.");
+    });
+    return () => { cancelled = true; };
+  }, [mode, drillId, registerPeriod]);
 
   const toggleMonthLock = async () => {
     if (!isHm && staff.role !== "hr" && !isAdminLikeRole(staff.role)) return;
@@ -2461,6 +2757,11 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
         <div className="row" style={{ marginBottom: 8, flexWrap: "wrap", gap: 6 }}>
           <div>
             <h3 className="h3" style={{ marginBottom: 2 }}>{mode === "live" ? tx("Live Attendance Board") : tx("Attendance Register")}</h3>
+            {mode === "register" && (
+              <div className="row-start" style={{ flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                <input className="inp" type="date" data-testid="register-date" value={registerDate} onChange={(e) => { setRegisterDate(e.target.value); setRegisterPeriod(payrollMonthForDate(e.target.value, sa.salaryCutoff).key); }} />
+              </div>
+            )}
             <div className="small">
               {isSup
                 ? tx("Read-only HK Live Board for Shift Builder.")
@@ -2511,7 +2812,7 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
                             <button
                               className="btn outline sm"
                               onClick={() => {
-                                const day = isLiveServerMode() ? klDateOffset(0) : "2026-12-20";
+                                const day = registerDate;
                                 const lv = sa.leaves.find((l) => l.staffId === p.id && l.status === "Approved" && l.from <= day && l.to >= day);
                                 if (lv || p.status === "Leave" || p.status === "Emergency Leave") {
                                   onToast("Blocked: " + displayName(p) + " has an Approved " + (lv?.type || p.status) + " record for " + day + ". Cancel or amend the Leave in Leave Application and Status first so entitlements stay accurate.");
@@ -2521,19 +2822,22 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
                                   onToast("Blocked: " + displayName(p) + " is scheduled Off today. Assign a shift or OT first before marking Present.");
                                   return;
                                 }
-                                setSa((prev) => ({
-                                  ...prev,
-                                  people: prev.people.map((x) => (x.id === p.id ? { ...x, status: "Present", lateMin: undefined } : x)),
-                                  auditLogs: [
-                                    { id: "au-" + Date.now(), module: "Attendance", action: "Register Excused", detail: displayName(p) + " marked Present in Register", by: displayName(staff), dept: staff.dept, at: nowShortTime() },
-                                    ...prev.auditLogs,
-                                  ],
-                                }));
-                                onToast("Updated Register for " + displayName(p) + " by " + staff.shortLabel);
+                                const reason = window.prompt(tx("Required audit reason for clock edit...")) || "";
+                                void persistRegisterCorrection(p.id, { markPresent: true, reason }).then((ok) => {
+                                  if (!ok) return;
+                                  if (!isLiveServerMode()) {
+                                    setSa((prev) => ({
+                                      ...prev,
+                                      people: prev.people.map((x) => (x.id === p.id ? { ...x, status: "Present", lateMin: undefined } : x)),
+                                    }));
+                                  }
+                                  onToast("Updated Register for " + displayName(p) + " by " + staff.shortLabel);
+                                });
                               }}
                             >
                               {tx("Mark Present")}
                             </button>
+                            <button className="btn outline sm" onClick={() => { setExcuseId(excuseId === p.id ? null : p.id); setExcuseReason(""); }}>{tx("Excuse Late")}</button>
                           </div>
                         ) : (
                           <span className="small">{sa.monthLock.locked ? tx("Locked") : tx("Read-only")}</span>
@@ -2546,6 +2850,20 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
             </tbody>
           </table>
         </div>
+
+        {mode === "register" && excuseId && (
+          <div className="box soft" style={{ marginTop: 10 }}>
+            <strong>{tx("Excuse Late")}</strong>
+            <input className="inp" style={{ marginTop: 6 }} placeholder={tx("Required audit reason for clock edit...")} value={excuseReason} onChange={(e) => setExcuseReason(e.target.value)} />
+            <button className="btn blue sm" style={{ marginTop: 6 }} onClick={() => {
+              void persistRegisterCorrection(excuseId, { excuseLate: true, reason: excuseReason }).then((ok) => {
+                if (!ok) return;
+                setExcuseId(null);
+                onToast(tx("Late arrival excused."));
+              });
+            }}>{tx("Confirm Excuse Late")}</button>
+          </div>
+        )}
 
         {mode === "register" && editId && (() => {
           const target = rows.find((x) => x.id === editId);
@@ -2566,17 +2884,25 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
                     if (!editReason.trim()) { onToast("An audit reason is required."); return; }
                     const lm = lateMinutesFor(editIn, target.shift, sa.v33Policy.lateGraceMinutes);
                     const em = earlyOutMinutesFor(editOut, target.shift, sa.v33Policy.lateGraceMinutes);
-                    setSa((prev) => ({
-                      ...prev,
-                      people: prev.people.map((x) => (x.id === target.id ? { ...x, clockIn: editIn, clockOut: editOut, status: lm > 0 ? "Late" : "Present", lateMin: lm > 0 ? lm : undefined, earlyOutMin: em > 0 ? em : undefined } : x)),
-                      dailyLedger: (prev.dailyLedger || []).map((x) => (x.staffId === target.id && x.date === (isLiveServerMode() ? klDateOffset(0) : "2026-12-20") ? { ...x, clockIn: editIn, clockOut: editOut, status: lm > 0 ? "Late" : "Present", lateMin: lm, earlyOutMin: em } : x)),
-                      auditLogs: [
-                        { id: "au-clk-" + Date.now(), module: "Attendance", action: "Register Clock Edited", detail: displayName(target) + " clock set to " + editIn + "–" + editOut + (lm > 0 ? " (Late +" + lm + "m)" : "") + (em > 0 ? " (Early-Out " + em + "m)" : "") + ": " + editReason.trim(), by: displayName(staff), dept: staff.dept, at: nowShortTime() },
-                        ...prev.auditLogs,
-                      ],
-                    }));
-                    setEditId(null);
-                    onToast("Saved clock times for " + displayName(target) + (lm > 0 ? " · Late +" + lm + "m" : "") + (em > 0 ? " · Early-Out " + em + "m" : ""));
+                    void persistRegisterCorrection(target.id, { clockIn: editIn, clockOut: editOut, reason: editReason }).then((ok) => {
+                      if (!ok) return;
+                      if (!isLiveServerMode()) {
+                        setSa((prev) => ({
+                          ...prev,
+                          people: prev.people.map((x) => (x.id === target.id ? { ...x, clockIn: editIn, clockOut: editOut, status: lm > 0 ? "Late" : "Present", lateMin: lm > 0 ? lm : undefined, earlyOutMin: em > 0 ? em : undefined } : x)),
+                          dailyLedger: (prev.dailyLedger || []).map((x) => (x.staffId === target.id && x.date === registerDate ? { ...x, clockIn: editIn, clockOut: editOut, status: lm > 0 ? "Late" : "Present", lateMin: lm, earlyOutMin: em } : x)),
+                        }));
+                      }
+                      setSa((prev) => ({
+                        ...prev,
+                        auditLogs: [
+                          { id: "au-clk-" + Date.now(), module: "Attendance", action: "Register Clock Edited", detail: displayName(target) + " clock set to " + editIn + "–" + editOut + (lm > 0 ? " (Late +" + lm + "m)" : "") + (em > 0 ? " (Early-Out " + em + "m)" : "") + ": " + editReason.trim(), by: displayName(staff), dept: staff.dept, at: nowShortTime() },
+                          ...prev.auditLogs,
+                        ],
+                      }));
+                      setEditId(null);
+                      onToast("Saved clock times for " + displayName(target) + (lm > 0 ? " · Late +" + lm + "m" : "") + (em > 0 ? " · Early-Out " + em + "m" : ""));
+                    });
                   }}
                 >
                   {tx("Save Clock Edit")}
@@ -2591,6 +2917,17 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
           <div className="box soft" style={{ marginTop: 12 }}>
             <div className="row" style={{ marginBottom: 6, flexWrap: "wrap", gap: 6 }}>
               <strong>{tx(SHOW_PUBLIC_HOLIDAYS_UI ? "Per-Staff Monthly Drill-Down (P / L / E / A / LV / PH / Off / NS)" : "Per-Staff Monthly Drill-Down (P / L / E / A / LV / Off / NS)")}</strong>
+              <button className="btn grey sm" onClick={() => {
+                const [y, m] = registerPeriod.split("-").map(Number);
+                const prev = m === 1 ? (y - 1) + "-12" : y + "-" + String(m - 1).padStart(2, "0");
+                setRegisterPeriod(prev);
+              }}>{tx("Prev")}</button>
+              <span className="small">{registerPeriod}</span>
+              <button className="btn grey sm" onClick={() => {
+                const [y, m] = registerPeriod.split("-").map(Number);
+                const next = m === 12 ? (y + 1) + "-01" : y + "-" + String(m + 1).padStart(2, "0");
+                setRegisterPeriod(next);
+              }}>{tx("Next")}</button>
               <select className="sel" style={{ maxWidth: 210 }} value={drillId} onChange={(e) => setDrillId(e.target.value)}>
                 {rows.map((p) => (
                   <option key={p.id} value={p.id}>{displayName(p)}{p.attendanceStartsFrom ? " " + tx("(Starts") + " " + p.attendanceStartsFrom + ")" : ""}</option>
@@ -2831,7 +3168,7 @@ export function AttendanceHub({ sa, setSa, staff, onToast, online = true, tab, s
       {isStaffShifts && canStaffShiftManager && <StaffShiftManager sa={sa} setSa={setSa} staff={staff} onToast={onToast} />}
       {curTab === "live" && <LiveAndRegisterTab sa={sa} setSa={setSa} staff={staff} onToast={onToast} mode="live" />}
       {curTab === "ot" && <OtPanel sa={sa} setSa={setSa} staff={staff} onToast={onToast} viewMode={otViewMode} />}
-      {curTab === "myperf" && <MyPerformanceCard sa={sa} staff={staff} />}
+      {curTab === "myperf" && <MyPerformanceCard sa={sa} staff={staff} setSa={setSa} onToast={onToast} />}
       {curTab === "register" && <LiveAndRegisterTab sa={sa} setSa={setSa} staff={staff} onToast={onToast} mode="register" />}
     </div>
   );

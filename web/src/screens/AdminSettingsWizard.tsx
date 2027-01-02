@@ -17,6 +17,7 @@ import {
   DB_SCHEMA_MAP,
   checkAdminConflicts,
   canOpenAdminSettings,
+  isDeptHod,
   canViewStatutoryLeaveEntitlements,
   computeAnnualLeaveEntitlement,
   deptToId,
@@ -32,12 +33,61 @@ import {
 import { alSplitOf, laborLawOf } from "../leaveAdmin";
 import { ImportCsvXlsx } from "../components/ImportCsvXlsx";
 import { ManageShiftsPanel } from "../components/ManageShiftsPanel";
+import { StaffShiftManager } from "../components/StaffShiftManager";
 import { V33AdminOpsPanel, HolidayAdminPanel } from "./V33ParityScreens";
 import { apiGetSettings, apiUpdateSetting, apiCreateMaintenanceInventory, apiUpdateMaintenanceInventory, apiUpdateUser, apiCreateUser, apiCreateInvite, apiResendInvite, apiCreatePasswordReset, isLiveServerMode, ApiClientError } from "../apiClient";
 import { buildStaffInviteMessage, buildWhatsAppInviteUrl, normalizeWhatsAppPhone, pageOrigin, staffSetupUrl } from "../whatsappInvite";
 import { cutoffPeriod, DEFAULT_OT_CUTOFF, DEFAULT_SALARY_CUTOFF, parseCutoffDays, type CutoffDays } from "../payrollCutoff";
 import { tr } from "../i18nV33";
 import { SHOW_PUBLIC_HOLIDAYS_UI } from "../uiFlags";
+
+function HodAwayPanel({ sa, setSa, onToast }: { sa: StaffAppState; setSa: React.Dispatch<React.SetStateAction<StaffAppState>>; onToast: (m: string) => void }) {
+  const hods = sa.people.filter((p) => p.role === "hod");
+  const away = new Set(sa.hodAwayUids || []);
+  useEffect(() => {
+    if (!isLiveServerMode()) return;
+    apiGetSettings().then(({ settings }) => {
+      const raw = settings?.hod_away_uids;
+      if (!Array.isArray(raw)) {
+        console.error("admin.hod_away_empty");
+        return;
+      }
+      setSa((prev) => ({ ...prev, hodAwayUids: raw.map(String) }));
+    }).catch((err) => {
+      console.error("admin.hod_away_load_failed", err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : tx("Could not load HOD away list."));
+    });
+  }, [onToast, setSa]);
+  const toggle = async (uid: string) => {
+    const next = away.has(uid) ? [...away].filter((id) => id !== uid) : [...away, uid];
+    try {
+      if (isLiveServerMode()) {
+        const res = await apiUpdateSetting("hod_away_uids", next);
+        if (!res || res.key !== "hod_away_uids") throw new Error("HOD away list was not saved.");
+      }
+      setSa((prev) => ({ ...prev, hodAwayUids: next }));
+      onToast(tx("Updated HOD away cover list."));
+    } catch (err) {
+      console.error("admin.hod_away_failed", err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : tx("Could not update HOD away list."));
+    }
+  };
+  return (
+    <div className="box" data-testid="hod-away-panel">
+      <h3 className="h3">{tx("HOD is away")}</h3>
+      <div className="small" style={{ marginBottom: 8 }}>{tx("When a department HOD is away, another active HOD can approve that department's pending OT with a cover comment.")}</div>
+      {hods.length === 0 && <div className="small">{tx("No HOD accounts found.")}</div>}
+      {hods.map((h) => (
+        <div key={h.id} className="row" style={{ padding: "6px 0", borderBottom: "1px solid #e2e8f0" }}>
+          <span>{displayName(h)} · {tx(h.dept)}</span>
+          <button className={"btn sm " + (away.has(h.id) ? "amber" : "grey")} data-testid={"hod-away-" + h.id} onClick={() => { void toggle(h.id); }}>
+            {away.has(h.id) ? tx("HOD is away") : tx("HOD is available")}
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 function SalaryOtCutoffPanel({ sa, setSa, onToast }: { sa: StaffAppState; setSa: React.Dispatch<React.SetStateAction<StaffAppState>>; onToast: (m: string) => void }) {
   const [salary, setSalary] = useState<CutoffDays>({ ...(sa.salaryCutoff || DEFAULT_SALARY_CUTOFF) });
@@ -370,6 +420,7 @@ interface Props {
 type SectionKey =
   | "general"
   | "roles"
+  | "staff_shift_manager"
   | "shifts"
   | "holidays"
   | "leave"
@@ -385,6 +436,7 @@ type SectionKey =
 const SECTIONS: { id: SectionKey; title: string; sub: string }[] = [
   { id: "general", title: "1. General & Languages", sub: "8 Attendance v33 languages + Admin-added languages + translation upload (Rule #10)" },
   { id: "roles", title: "2. Roles, Permissions & Staff Directory", sub: "Admin+HM dual-role, v33 users CRUD, anywhere/resignDate/password gates + CSV import (see Section 11 for Invite Links & Resets)" },
+  { id: "staff_shift_manager", title: "Staff Shift Manager", sub: "Assign monthly staff shifts" },
   { id: "shifts", title: "3. Shifts & Clock Rules", sub: "Locked HK Hard-Block, Hotel GPS, Monthly Attendance Cutoff, Shifts Management + CSV import (Rules #4, #7, #8)" },
   { id: "holidays", title: "4. Public Holidays", sub: "Malaysia National Holidays by year (2026 / 2027 / 2028) — Add, Edit & Remove (HR / Admin)" },
   { id: "leave", title: "5. Leave Entitlements & Types", sub: "EA 1955 types (Maternity 98d / Paternity 7d), tenure defaults + CSV import (Rule #9)" },
@@ -401,10 +453,11 @@ const SECTIONS: { id: SectionKey; title: string; sub: string }[] = [
 export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast, canImpersonate, onViewAsUser, canEditMaintInventory, currentUserId, onToggleUserActive, onDeleteUser }: Props) {
   const allowed = canOpenAdminSettings(staff.role, sa);
   const isMaintManager = canEditMaintInventory ?? staff.role === "engineering";
-  const isFullAdminSetup = staff.role === "admin" || staff.role === "superuser" || staff.role === "hm";
-  const maintOnlySetup = isMaintManager && !isFullAdminSetup;
-  const visibleSections = maintOnlySetup
-    ? SECTIONS.filter((x) => x.id === "maint_inventory")
+  const isFullAdminSetup = staff.role === "admin" || staff.role === "superuser" || staff.role === "hm" || staff.role === "hr";
+  const hodOnlySetup = isDeptHod(staff.role) && !isFullAdminSetup;
+  const maintOnlySetup = hodOnlySetup && isMaintManager;
+  const visibleSections = hodOnlySetup
+    ? SECTIONS.filter((x) => x.id === "staff_shift_manager" || x.id === "shifts" || (isMaintManager && x.id === "maint_inventory"))
     : SECTIONS.filter((x) => SHOW_PUBLIC_HOLIDAYS_UI || x.id !== "holidays");
   const [openSec, setOpenSec] = useState<SectionKey | null>(null);
   const [newMaintName, setNewMaintName] = useState("");
@@ -746,6 +799,14 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
 
   const renderWizardBody = () => {
     if (!openSec) return null;
+
+    if (openSec === "staff_shift_manager") {
+      return (
+        <div data-testid="admin-staff-shift-manager">
+          <StaffShiftManager sa={sa} setSa={setSa} staff={staff} onToast={onToast} />
+        </div>
+      );
+    }
 
     if (openSec === "maint_inventory") {
       const adjustStock = async (itemId: string, delta: number) => {
@@ -1629,6 +1690,13 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
     }
 
     if (openSec === "shifts") {
+      if (hodOnlySetup) {
+        return (
+          <div data-testid="admin-hod-shifts-management">
+            <ManageShiftsPanel draft={draft} setDraft={setDraft} setSa={setSa} onToast={onToast} setDirty={setDirty} staff={staff} sa={sa} />
+          </div>
+        );
+      }
       return (
         <div>
           <div className="row" style={{ marginBottom: 8 }}>
@@ -1983,16 +2051,21 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
 
   return (
     <div>
-      {!maintOnlySetup && (
+      {!hodOnlySetup && (staff.role === "admin" || staff.role === "superuser" || staff.role === "hm" || staff.role === "hr") && (
+        <HodAwayPanel sa={sa} setSa={setSa} onToast={onToast} />
+      )}
+      {!openSec && (
       <div className="box soft row" style={{ flexWrap: "wrap", gap: 8 }}>
         <div>
           <h3 className="h3" style={{ marginBottom: 2 }}>{tx("Admin Settings · Guided Setup")}</h3>
           <div className="small">{visibleSections.length} {tx("Guided Setup Wizards")}</div>
-          <div className="small">{tx("Every master-data section supports Manual Add/Edit/Delete + Real CSV/Excel Import + 10-Rule Cross-Setting Conflict Validator.")}</div>
+          <div className="small">{hodOnlySetup ? tx("Staff Shift Manager and Shifts Management for your department.") : tx("Every master-data section supports Manual Add/Edit/Delete + Real CSV/Excel Import + 10-Rule Cross-Setting Conflict Validator.")}</div>
         </div>
+        {!hodOnlySetup && (
         <button className="btn outline sm" onClick={ () => setShowSchemaMap((v) => !v)}>
           {showSchemaMap ? tx("Hide D1 Schema Map") : tx("View D1 Schema Map")}
         </button>
+        )}
       </div>
       )}
       {maintOnlySetup && !openSec && (
@@ -2002,7 +2075,7 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
         </div>
       )}
 
-      {!maintOnlySetup && showSchemaMap && (
+      {!hodOnlySetup && showSchemaMap && (
         <div className="box">
           <h3 className="h3">{tx("D1 Relational Schema & Migration Mapping (Attendance v33 + HK v1.8)")}</h3>
           <div className="tbl-wrap">
@@ -2054,7 +2127,7 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
             </div>
 )}
 
-          {openSec !== "shifts" && openSec !== "holidays" && openSec !== "salary_ot" && (
+          {openSec !== "shifts" && openSec !== "holidays" && openSec !== "salary_ot" && openSec !== "staff_shift_manager" && (
             <div className="seg att-tabs" style={{ marginBottom: 10 }}>
               <button className={wizStep === 0 ? "active" : ""} onClick={ () => setWizStep(0)}>{tx("Step 1 · Manual Setup")}</button>
               <button className={wizStep === 1 ? "active" : ""} onClick={ () => setWizStep(1)}>{tx("Step 2 · Import / Extra")}</button>
@@ -2075,14 +2148,16 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
 )}
 
           <div className="row" style={{ marginTop: 12 }}>
-            {openSec !== "shifts" && openSec !== "holidays" && openSec !== "salary_ot" && (wizStep === 0 ? (
+            {openSec !== "shifts" && openSec !== "holidays" && openSec !== "salary_ot" && openSec !== "staff_shift_manager" && (wizStep === 0 ? (
               <button className="btn outline sm" onClick={ () => setWizStep(1)}>{tx("Next Step →")}</button>
 ) : (
               <button className="btn outline sm" onClick={ () => setWizStep(0)}>{tx("← Step 1")}</button>
 ))}
+            {openSec !== "staff_shift_manager" && (
             <button className="btn green sm" disabled={conflicts.length > 0} onClick={saveWizard}>
               {tx("Save & Validate (")}{conflicts.length} {tx("conflicts)")}
             </button>
+            )}
           </div>
         </div>
 )}

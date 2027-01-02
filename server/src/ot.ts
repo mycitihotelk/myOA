@@ -1,7 +1,7 @@
 import { appendAuditLog } from "./audit-log.ts";
 import { addDays, ApiError, isValidHhMm, isValidIsoDate, klDateTimeToUtc, klParts, type SqlDatabase } from "./db.ts";
 import { getMaxDailyHours, otMultiplierForDayType, parseHhmmToMinutes, verifyLocationForPunch, type GeoPayload } from "./attendance-clock.ts";
-import { canAccessDepartment, canClaimOwnOt, canCreateTeamOt, canGiveHmFinalApproval, hasRole, isManagerLike, isNonStaff } from "./rbac.ts";
+import { canAccessDepartment, canClaimOwnOt, canCreateTeamOt, canGiveHmFinalApproval, hasRole, isAdminLike, isManagerLike, isNonStaff } from "./rbac.ts";
 import { assertDateNotLocked, isDateLocked, resolveEffectiveDay, type ShiftRow } from "./rosters.ts";
 import { defaultOpsScope, omitTenantId, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
 import type { SessionUser, UserRecord } from "./types.ts";
@@ -53,7 +53,7 @@ export const OT_CLOCK_OPEN_MINUTES = 15;
 export async function listOtRequests(
   db: SqlDatabase,
   actor: SessionUser,
-  options: { status?: string; department?: string } = {},
+  options: { status?: string; department?: string; uid?: string; from?: string; to?: string } = {},
   scope: OpsTenantScope = defaultOpsScope(),
 ) {
   const sql = sqlFromScope(db, scope);
@@ -61,13 +61,17 @@ export async function listOtRequests(
   const params: unknown[] = [scope.tenantId];
   if (options.status) { where.push("o.status = ?"); params.push(options.status); }
   if (options.department) { where.push("o.department = ?"); params.push(options.department); }
+  if (options.uid) { where.push("o.uid = ?"); params.push(options.uid); }
+  if (options.from) { where.push("o.work_date >= ?"); params.push(options.from); }
+  if (options.to) { where.push("o.work_date <= ?"); params.push(options.to); }
   if (!isManagerLike(actor) && actor.role === "staff") { where.push("o.uid = ?"); params.push(actor.uid); }
+  const limitSql = options.from || options.to || options.uid ? "" : " LIMIT 200";
   const rows = await sql.query<Record<string, unknown>>(
     `SELECT o.*, u.name AS staff_name, u.nickname AS staff_nickname, u.staff_code
      FROM ot_requests o
      LEFT JOIN users u ON u.uid = o.uid
      WHERE ${where.join(" AND ")}
-     ORDER BY o.created_at DESC LIMIT 200`,
+     ORDER BY o.created_at DESC${limitSql}`,
     params,
   );
   return rows.filter((r) => {
@@ -169,7 +173,8 @@ async function syncLedgerOtHours(
   const sumRow = await sql.queryOne<{ total_min: number | null }>(
     `SELECT COALESCE(SUM(verified_minutes), 0) AS total_min
      FROM ot_requests
-     WHERE tenant_id = ? AND uid = ? AND work_date = ? AND status IN ('approved', 'auto_approved')`,
+     WHERE tenant_id = ? AND uid = ? AND work_date = ? AND status IN ('approved', 'auto_approved')
+       AND ot_flags_json NOT LIKE '%"register_void"%'`,
     [scope.tenantId, uid, workDate],
   );
   const recomputedHours = Math.max(0, Math.round(((sumRow?.total_min ?? 0) / 60) * 100) / 100);
@@ -400,7 +405,7 @@ export async function decideOtRequest(
     throw new ApiError(403, "SELF_APPROVAL_FORBIDDEN", "You cannot approve your own OT request.");
   }
 
-  if (decision === "approve" && ["pending_hod", "pending_hm", "auto_approved"].includes(row.status) && ((row.status === "pending_hod" && hasRole(actor, "hod") && canAccessDepartment(actor, row.department)) || canGiveHmFinalApproval(actor))) {
+  if (decision === "approve" && ["pending_hod", "pending_hm", "auto_approved"].includes(row.status) && ((row.status === "pending_hod" && hasRole(actor, "hod")) || canGiveHmFinalApproval(actor))) {
     const staffUser = await db.first<UserRecord>("SELECT * FROM users WHERE uid = ?", [row.uid]);
     if (staffUser) await assertNoShiftConflict(db, staffUser, row.work_date, row.start_time, row.end_time, scope);
   }
@@ -413,7 +418,16 @@ export async function decideOtRequest(
     if (!hasRole(actor, "hod") && !canGiveHmFinalApproval(actor)) {
       throw new ApiError(403, "FORBIDDEN", "Only HOD, HM, Superuser, or Admin + HM can decide pending_hod OT.");
     }
-    if (hasRole(actor, "hod") && !canGiveHmFinalApproval(actor) && !canAccessDepartment(actor, row.department)) {
+    const coveringAwayHod = hasRole(actor, "hod") && !canGiveHmFinalApproval(actor) && !canAccessDepartment(actor, row.department);
+    if (coveringAwayHod) {
+      const away = await departmentHodIsAway(db, row.department);
+      if (!away) {
+        throw new ApiError(403, "FORBIDDEN_DEPT", "Cannot decide OT for another department.");
+      }
+      if (!reason.trim()) {
+        throw new ApiError(400, "COVER_COMMENT_REQUIRED", "A mandatory cover comment is required when the department HOD is away.");
+      }
+    } else if (hasRole(actor, "hod") && !canGiveHmFinalApproval(actor) && !canAccessDepartment(actor, row.department)) {
       throw new ApiError(403, "FORBIDDEN_DEPT", "Cannot decide OT for another department.");
     }
     if (decision === "reject") {
@@ -524,7 +538,7 @@ export async function decideOtRequest(
     action: `ot.${decision}`,
     entityType: "ot_request",
     entityId: otId,
-    details: { previousStatus: row.status, reason, revokedVerifiedMinutes },
+    details: { previousStatus: row.status, reason, revokedVerifiedMinutes, coverComment: reason },
     at: nowIso,
   });
 
@@ -893,6 +907,17 @@ export async function autoClockOutForgottenOtAfterMidnight(
       continue;
     }
     if (row.is_emergency === 1) {
+      if (row.needs_post_midnight_end_time !== 1) {
+        const marked = await sql.execute(
+          "UPDATE ot_requests SET needs_post_midnight_end_time = 1, version = version + 1, updated_at = ? WHERE id = ? AND tenant_id = ? AND ot_clock_out_at IS NULL",
+          [nowIso, row.id, scope.tenantId],
+        );
+        if (marked.changes !== 1) {
+          console.info("auto_ot_clock_out skipped: emergency OT post-midnight flag was not updated", { otId: row.id, uid: row.uid });
+        }
+      } else {
+        console.info("auto_ot_clock_out skipped: emergency OT already flagged for post-midnight end time", { otId: row.id, uid: row.uid });
+      }
       console.info("auto_ot_clock_out skipped: emergency OT stays open until staff clock-out or post-midnight end time", {
         otId: row.id,
         uid: row.uid,
@@ -1209,4 +1234,171 @@ export async function autoCloseOpenOt(db: SqlDatabase, now = new Date(), scope: 
     closedOt += 1;
   }
   return { closedOt };
+}
+
+export async function loadHodAwayUids(db: SqlDatabase): Promise<string[]> {
+  const row = await db.first<{ value_json: string }>("SELECT value_json FROM settings WHERE key = 'hod_away_uids'");
+  if (!row) return [];
+  try {
+    const parsed = JSON.parse(row.value_json);
+    if (!Array.isArray(parsed)) {
+      console.error("hod_away_uids.parse_not_array", row.value_json);
+      return [];
+    }
+    return parsed.map(String).filter(Boolean);
+  } catch (err) {
+    console.error("hod_away_uids.parse_failed", err instanceof Error ? err.message : String(err));
+    return [];
+  }
+}
+
+export async function departmentHodIsAway(db: SqlDatabase, department: string): Promise<boolean> {
+  const away = new Set(await loadHodAwayUids(db));
+  if (away.size === 0) return false;
+  const hods = await db.all<{ uid: string }>(
+    "SELECT uid FROM users WHERE role = 'hod' AND department = ? AND active = 1",
+    [department],
+  );
+  if (hods.length === 0) {
+    console.info("hod_away.no_active_hod", department);
+    return false;
+  }
+  return hods.some((h) => away.has(h.uid));
+}
+
+function canEditOtRegister(actor: SessionUser, department: string): boolean {
+  if (isAdminLike(actor.role) || hasRole(actor, "hm") || hasRole(actor, "hr")) return true;
+  return hasRole(actor, "hod") && canAccessDepartment(actor, department);
+}
+
+function otIsVoided(row: OtRequestRow): boolean {
+  return parseOtFlags(row.ot_flags_json).includes("register_void");
+}
+
+export async function editOtRegisterRow(
+  db: SqlDatabase,
+  actor: SessionUser,
+  otId: string,
+  input: { startTime?: string; endTime?: string; reason?: string; status?: string; correctionReason: string },
+  now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
+): Promise<OtRequestRow> {
+  const sql = sqlFromScope(db, scope);
+  const correctionReason = String(input.correctionReason || "").trim();
+  if (!correctionReason) throw new ApiError(400, "REASON_REQUIRED", "A mandatory reason is required to edit an OT Register row.");
+  const row = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
+  if (!row) throw new ApiError(404, "OT_NOT_FOUND", "OT request not found.");
+  if (!canEditOtRegister(actor, row.department)) throw new ApiError(403, "FORBIDDEN", "Not permitted to edit this OT Register row.");
+  if (otIsVoided(row)) throw new ApiError(409, "OT_VOIDED", "Cannot edit a voided OT Register row.");
+  await assertDateNotLocked(db, row.work_date, scope);
+  const startTime = input.startTime ?? row.start_time;
+  const endTime = input.endTime ?? row.end_time;
+  if (!isValidHhMm(startTime) || !isValidHhMm(endTime)) throw new ApiError(400, "INVALID_TIME", "startTime and endTime must be valid HH:MM.");
+  const nextStatus = input.status ? String(input.status) : row.status;
+  const allowedStatus = ["pending_hod", "pending_hm", "approved", "auto_approved", "rejected", "cancelled"];
+  if (!allowedStatus.includes(nextStatus)) throw new ApiError(400, "INVALID_STATUS", "Unsupported OT status.");
+  const requestedMinutes = durationMinutes(startTime, endTime);
+  if (requestedMinutes <= 0) throw new ApiError(400, "INVALID_WINDOW", "OT start and end must span a positive duration.");
+  const nowIso = now.toISOString();
+  const nextReason = input.reason !== undefined ? String(input.reason) : row.reason;
+  let verifiedMinutes = row.verified_minutes;
+  if (row.ot_clock_in_at && row.ot_clock_out_at && (nextStatus === "approved" || nextStatus === "auto_approved")) {
+    verifiedMinutes = verifiedOtMinutes({ ...row, start_time: startTime, end_time: endTime, approved_minutes: requestedMinutes, status: nextStatus as OtRequestRow["status"] }, new Date(row.ot_clock_out_at));
+  } else if (nextStatus !== "approved" && nextStatus !== "auto_approved") {
+    verifiedMinutes = 0;
+  }
+  const approvedMinutes = nextStatus === "approved" || nextStatus === "auto_approved" ? requestedMinutes : 0;
+  const updated = await sql.execute(
+    `UPDATE ot_requests
+     SET start_time = ?, end_time = ?, requested_minutes = ?, approved_minutes = ?, verified_minutes = ?,
+         reason = ?, status = ?, version = version + 1, updated_at = ?
+     WHERE id = ? AND tenant_id = ? AND version = ?`,
+    [startTime, endTime, requestedMinutes, approvedMinutes, verifiedMinutes, nextReason, nextStatus, nowIso, otId, scope.tenantId, row.version],
+  );
+  if (updated.changes !== 1) throw new ApiError(409, "OT_CONFLICT", "OT row changed concurrently. Reload and try again.");
+  await syncLedgerOtHours(db, row.uid, row.work_date, verifiedMinutes / 60, row.day_type, row.multiplier, nowIso, scope);
+  await appendAuditLog(db, {
+    actorId: actor.uid,
+    actorRole: actor.role,
+    action: "ot.register_edit",
+    entityType: "ot_request",
+    entityId: otId,
+    details: { before: { start: row.start_time, end: row.end_time, status: row.status, reason: row.reason }, after: { startTime, endTime, status: nextStatus, reason: nextReason }, correctionReason },
+    at: nowIso,
+  });
+  const next = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
+  if (!next) throw new Error("Failed to read updated OT");
+  return omitTenantId(next as unknown as Record<string, unknown>) as unknown as OtRequestRow;
+}
+
+export async function voidOtRegisterRow(
+  db: SqlDatabase,
+  actor: SessionUser,
+  otId: string,
+  reason: string,
+  now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
+): Promise<OtRequestRow> {
+  const sql = sqlFromScope(db, scope);
+  const voidReason = String(reason || "").trim();
+  if (!voidReason) throw new ApiError(400, "REASON_REQUIRED", "A mandatory reason is required to void an OT Register row.");
+  const row = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
+  if (!row) throw new ApiError(404, "OT_NOT_FOUND", "OT request not found.");
+  if (!canEditOtRegister(actor, row.department)) throw new ApiError(403, "FORBIDDEN", "Not permitted to void this OT Register row.");
+  if (otIsVoided(row)) throw new ApiError(409, "OT_ALREADY_VOIDED", "OT Register row is already voided.");
+  await assertDateNotLocked(db, row.work_date, scope);
+  const flags = parseOtFlags(row.ot_flags_json);
+  flags.push("register_void");
+  const nowIso = now.toISOString();
+  const updated = await sql.execute(
+    `UPDATE ot_requests
+     SET verified_minutes = 0, cancel_reason = ?, ot_flags_json = ?, version = version + 1, updated_at = ?
+     WHERE id = ? AND tenant_id = ? AND version = ?`,
+    [voidReason, JSON.stringify(flags), nowIso, otId, scope.tenantId, row.version],
+  );
+  if (updated.changes !== 1) throw new ApiError(409, "OT_CONFLICT", "OT row changed concurrently. Reload and try again.");
+  await syncLedgerOtHours(db, row.uid, row.work_date, 0, row.day_type, row.multiplier, nowIso, scope);
+  await appendAuditLog(db, {
+    actorId: actor.uid,
+    actorRole: actor.role,
+    action: "ot.register_void",
+    entityType: "ot_request",
+    entityId: otId,
+    details: { reason: voidReason, previousVerifiedMinutes: row.verified_minutes },
+    at: nowIso,
+  });
+  const next = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
+  if (!next) throw new Error("Failed to read voided OT");
+  return omitTenantId(next as unknown as Record<string, unknown>) as unknown as OtRequestRow;
+}
+
+export async function deleteOtRegisterRow(
+  db: SqlDatabase,
+  actor: SessionUser,
+  otId: string,
+  reason: string,
+  now = new Date(),
+  scope: OpsTenantScope = defaultOpsScope(),
+): Promise<{ deleted: true; id: string }> {
+  if (!isAdminLike(actor.role)) throw new ApiError(403, "FORBIDDEN", "Only Admin or Superuser can delete an OT Register row.");
+  const sql = sqlFromScope(db, scope);
+  const deleteReason = String(reason || "").trim();
+  if (!deleteReason) throw new ApiError(400, "REASON_REQUIRED", "A mandatory reason is required to delete an OT Register row.");
+  const row = await sql.queryOne<OtRequestRow>("SELECT * FROM ot_requests WHERE id = ? AND tenant_id = ?", [otId, scope.tenantId]);
+  if (!row) throw new ApiError(404, "OT_NOT_FOUND", "OT request not found.");
+  await assertDateNotLocked(db, row.work_date, scope);
+  const nowIso = now.toISOString();
+  const deleted = await sql.execute("DELETE FROM ot_requests WHERE id = ? AND tenant_id = ? AND version = ?", [otId, scope.tenantId, row.version]);
+  if (deleted.changes !== 1) throw new ApiError(409, "OT_CONFLICT", "OT row changed concurrently. Reload and try again.");
+  await syncLedgerOtHours(db, row.uid, row.work_date, 0, row.day_type, row.multiplier, nowIso, scope);
+  await appendAuditLog(db, {
+    actorId: actor.uid,
+    actorRole: actor.role,
+    action: "ot.register_delete",
+    entityType: "ot_request",
+    entityId: otId,
+    details: { reason: deleteReason, uid: row.uid, workDate: row.work_date },
+    at: nowIso,
+  });
+  return { deleted: true, id: otId };
 }

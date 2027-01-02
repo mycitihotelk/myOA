@@ -205,6 +205,51 @@ export function formatOperationalHoursCsv(rows: OperationalHoursRow[]): string {
   return [header, ...lines].join("\n") + "\n";
 }
 
+export function periodKeyFromSearch(searchParams: URLSearchParams): string {
+  return String(searchParams.get("period") || searchParams.get("yearMonth") || "").trim();
+}
+
+export async function resolveRegisterDateRange(
+  db: SqlDatabase,
+  searchParams: URLSearchParams,
+): Promise<{ fromDate: string; toDate: string; periodKey: string }> {
+  const fromDate = String(searchParams.get("from") || "").trim();
+  const toDate = String(searchParams.get("to") || "").trim();
+  const periodKey = periodKeyFromSearch(searchParams);
+  if (fromDate && toDate) return { fromDate, toDate, periodKey };
+  if (!periodKey) {
+    throw new ApiError(400, "INVALID_DATE_RANGE", "from/to or period (or yearMonth) is required.");
+  }
+  const cutoff = await salaryCutoffFromDb(db);
+  const bounds = getCycleBounds(periodKey, cutoff);
+  return { fromDate: bounds.cycleStart, toDate: bounds.cycleEnd, periodKey };
+}
+
+async function listPeriodLedgers(
+  db: SqlDatabase,
+  actor: SessionUser,
+  fromDate: string,
+  toDate: string,
+  department: string | undefined,
+  scope: OpsTenantScope,
+) {
+  const isSelfOnly = !seesAllDepartments(actor) && !hasRole(actor, "hod") && !hasRole(actor, "supervisor");
+  const rows = omitTenantIdRows(await sqlFromScope(db, scope).query<Record<string, unknown>>(
+    `SELECT l.*, u.department AS department, u.role AS role
+     FROM attendance_daily_ledger l
+     JOIN users u ON u.uid = l.uid
+     WHERE l.tenant_id = ? AND l.work_date >= ? AND l.work_date <= ?${isSelfOnly ? " AND l.uid = ?" : ""}
+     ORDER BY l.work_date ASC, l.uid ASC`,
+    isSelfOnly ? [scope.tenantId, fromDate, toDate, actor.uid] : [scope.tenantId, fromDate, toDate],
+  ));
+  return rows.filter((r) => {
+    const dept = String(r.department || "");
+    if (department && dept !== department) return false;
+    if (isSelfOnly) return r.uid === actor.uid;
+    return canAccessDepartment(actor, dept);
+  });
+}
+
 export async function getMonthlyOperationalHours(
   db: SqlDatabase,
   actor: SessionUser,
@@ -219,9 +264,14 @@ export async function getMonthlyOperationalHours(
     toDate: bounds.cycleEnd,
     department,
   }, scope);
+  const ledgers = await listPeriodLedgers(db, actor, bounds.cycleStart, bounds.cycleEnd, department, scope);
   return {
     ...report,
     periodKey,
+    yearMonth: periodKey,
+    fromDate: bounds.cycleStart,
+    toDate: bounds.cycleEnd,
+    ledgers,
     filename: `myoa-operational-hours-${periodKey}.csv`,
   };
 }
@@ -264,6 +314,7 @@ export async function getPersonAttendanceRegister(
     fromDate,
     toDate,
     entries,
+    ledgers: entries,
   };
 }
 

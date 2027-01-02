@@ -333,8 +333,15 @@ export async function apiUpdateRoomStatus(roomNumber: string, patch: Record<stri
   return apiReq("/api/rooms/" + encodeURIComponent(roomNumber), { method: "PATCH", body: patch });
 }
 
-export async function apiListOt(): Promise<{ otRequests: Record<string, unknown>[] }> {
-  return apiReq("/api/ot");
+export async function apiListOt(opts: { status?: string; department?: string; uid?: string; from?: string; to?: string } = {}): Promise<{ otRequests: Record<string, unknown>[] }> {
+  const qs = new URLSearchParams();
+  if (opts.status) qs.set("status", opts.status);
+  if (opts.department) qs.set("department", opts.department);
+  if (opts.uid) qs.set("uid", opts.uid);
+  if (opts.from) qs.set("from", opts.from);
+  if (opts.to) qs.set("to", opts.to);
+  const q = qs.toString();
+  return apiReq("/api/ot" + (q ? "?" + q : ""));
 }
 
 export async function apiCreateOt(input: {
@@ -912,6 +919,36 @@ export async function apiAdjustAttendance(ledgerId: string, body: { clockIn?: st
   return apiReq("/api/attendance/ledger/" + encodeURIComponent(ledgerId), { method: "PATCH", body });
 }
 
+export async function apiCorrectAttendance(body: {
+  uid: string;
+  workDate: string;
+  clockIn?: string;
+  clockOut?: string;
+  clockInTime?: string;
+  clockOutTime?: string;
+  markPresent?: boolean;
+  excuseLate?: boolean;
+  reason: string;
+}): Promise<{ ledger: Record<string, unknown> }> {
+  return apiReq("/api/attendance/correct", { method: "POST", body });
+}
+
+export async function apiEditOt(otId: string, body: { startTime?: string; endTime?: string; reason?: string; status?: string; correctionReason: string }): Promise<{ ot: Record<string, unknown> }> {
+  return apiReq("/api/ot/" + encodeURIComponent(otId), { method: "PATCH", body });
+}
+
+export async function apiVoidOt(otId: string, reason: string): Promise<{ ot: Record<string, unknown> }> {
+  return apiReq("/api/ot/" + encodeURIComponent(otId) + "/void", { method: "POST", body: { reason } });
+}
+
+export async function apiDeleteOt(otId: string, reason: string): Promise<{ deleted: boolean; id: string }> {
+  return apiReq("/api/ot/" + encodeURIComponent(otId), { method: "DELETE", body: { reason } });
+}
+
+export async function apiSubmitEmergencyOtEnd(otId: string, endTime: string, reason: string): Promise<{ ot: Record<string, unknown> }> {
+  return apiReq("/api/ot/" + encodeURIComponent(otId) + "/emergency-end-time", { method: "POST", body: { endTime, reason } });
+}
+
 export async function apiMonthLock(periodKey: string, note = ""): Promise<{ lock: Record<string, unknown> }> {
   return apiReq("/api/month-locks", { method: "POST", body: { periodKey, note } });
 }
@@ -920,12 +957,12 @@ export async function apiMonthUnlock(periodKey: string): Promise<{ unlocked: boo
   return apiReq("/api/month-locks/" + encodeURIComponent(periodKey), { method: "DELETE" });
 }
 
-export async function apiGetMonthlyReport(yearMonth: string): Promise<{ yearMonth: string; rows?: Record<string, unknown>[]; locked?: boolean; periodKey?: string; ledgers?: Record<string, unknown>[] }> {
-  return apiReq("/api/reports/monthly?yearMonth=" + encodeURIComponent(yearMonth));
+export async function apiGetMonthlyReport(period: string): Promise<{ yearMonth: string; rows?: Record<string, unknown>[]; locked?: boolean; periodKey?: string; ledgers?: Record<string, unknown>[]; fromDate?: string; toDate?: string }> {
+  return apiReq("/api/reports/monthly?period=" + encodeURIComponent(period));
 }
 
-export async function apiGetRegisterReport(uid: string, yearMonth: string): Promise<{ uid: string; yearMonth: string; ledgers?: Record<string, unknown>[]; rows?: Record<string, unknown>[] }> {
-  return apiReq("/api/reports/register/" + encodeURIComponent(uid) + "?yearMonth=" + encodeURIComponent(yearMonth));
+export async function apiGetRegisterReport(uid: string, period: string): Promise<{ uid: string; yearMonth?: string; fromDate?: string; toDate?: string; ledgers?: Record<string, unknown>[]; entries?: Record<string, unknown>[]; rows?: Record<string, unknown>[] }> {
+  return apiReq("/api/reports/register/" + encodeURIComponent(uid) + "?period=" + encodeURIComponent(period));
 }
 
 export async function apiBulkAssignRoster(input: { uids: string[]; dates: string[]; shiftCode: string; kind?: string }): Promise<{ updated: number }> {
