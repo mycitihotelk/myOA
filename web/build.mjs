@@ -71,82 +71,14 @@ const manifest = {
 };
 fs.writeFileSync(path.join(distDir, "manifest.webmanifest"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
 
-// ---- Service worker: strict static shell allowlist, never caches auth/token URLs or /api/* (M055, M279) ----
-const swCode = `const CACHE_NAME = "myoa-shell-v3";
-const SHELL_ASSETS = ["/", "/index.html", "/app.js", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/apple-touch-icon.png", "/favicon.png"];
-const SHELL_ASSET_SET = new Set(SHELL_ASSETS);
-
-function isAuthOrTokenUrl(url) {
-  const p = url.pathname.toLowerCase();
-  if (p.startsWith("/invite") || p.startsWith("/reset") || p.startsWith("/auth")) return true;
-  if (url.search && /(?:^|[?&])(invite|reset|token|code)=/i.test(url.search)) return true;
-  return false;
+const publicSw = path.join(publicDir, "sw.js");
+if (fs.existsSync(publicSw)) {
+  fs.copyFileSync(publicSw, path.join(distDir, "sw.js"));
+} else {
+  console.error("build.sw_public_missing");
+  throw new Error("Missing web/public/sw.js");
 }
 
-self.addEventListener("install", (event) => {
-  // M279: Do NOT swallow precache failures or skipWaiting before precache succeeds
-  event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then((c) => c.addAll(SHELL_ASSETS))
-      .then(() => self.skipWaiting())
-  );
-});
-
-self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith("myoa-") && k !== CACHE_NAME).map((k) => caches.delete(k))))
-      .then(() => caches.open(CACHE_NAME))
-      .then(async (cache) => {
-        // M055: Purge any non-shell or auth/token-bearing cached entries
-        const reqs = await cache.keys();
-        await Promise.all(
-          reqs.map((r) => {
-            try {
-              const u = new URL(r.url);
-              if (isAuthOrTokenUrl(u) || u.search || !SHELL_ASSET_SET.has(u.pathname)) {
-                return cache.delete(r);
-              }
-            } catch {}
-            return Promise.resolve(false);
-          })
-        );
-      })
-      .then(() => self.clients.claim())
-  );
-});
-
-self.addEventListener("fetch", (event) => {
-  const req = event.request;
-  if (req.method !== "GET") return;
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-  // API calls and auth/token URLs always bypass Cache Storage completely (M055)
-  if (url.pathname === "/api" || url.pathname.startsWith("/api/")) return;
-  if (isAuthOrTokenUrl(url)) return;
-  const isApprovedShell = !url.search && SHELL_ASSET_SET.has(url.pathname);
-  event.respondWith(
-    fetch(req)
-      .then((res) => {
-        if (isApprovedShell && res && res.ok && res.type === "basic") {
-          const copy = res.clone();
-          event.waitUntil(caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {}));
-        }
-        return res;
-      })
-      .catch(() =>
-        (isApprovedShell ? caches.match(req) : Promise.resolve(undefined)).then((hit) => {
-          if (hit) return hit;
-          if (req.mode === "navigate") return caches.match("/").then((shell) => shell || Response.error());
-          return Response.error();
-        })
-      )
-  );
-});
-`;
-fs.writeFileSync(path.join(distDir, "sw.js"), swCode, "utf8");
-
-// Service worker registration lives in src/App.tsx (live server mode only), so it is not duplicated here.
 const html = `<!DOCTYPE html>
 <html lang="en">
 <head>

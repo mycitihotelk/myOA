@@ -22,6 +22,8 @@ function routerEnvFromWorker(env: MyoaEnv | undefined, override?: RouterEnv): Ro
     ezeeSyncToken: env.EZEE_SYNC_TOKEN,
     backupSigningSecret: env.MYOA_BACKUP_SECRET || env.MYOA_CRON_SECRET || env.CRON_SECRET,
     revenueDb: env.REVENUE_DB ? wrapD1(env.REVENUE_DB) : undefined,
+    vapidPublicKey: env.VAPID_PUBLIC_KEY,
+    vapidPrivateKey: env.VAPID_PRIVATE_KEY,
   };
 }
 

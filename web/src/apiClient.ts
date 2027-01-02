@@ -649,6 +649,12 @@ export interface ServerShift {
   break_minutes: number;
   overnight: number;
   active: number;
+  halfDay?: boolean;
+  nightAllowance?: boolean;
+  half_day?: number;
+  night_allowance?: number;
+  color?: string;
+  paidHours?: number;
 }
 
 export async function apiListShifts(): Promise<{ shifts: ServerShift[] }> {
@@ -664,6 +670,9 @@ export interface ShiftSaveInput {
   breakMinutes: number;
   overnight: boolean;
   active?: boolean;
+  halfDay?: boolean;
+  nightAllowance?: boolean;
+  color?: string;
 }
 
 /** List shifts. includeInactive=true (roster managers only) also returns deactivated shifts for the Admin Shifts Management table. */
@@ -1102,4 +1111,20 @@ export async function apiCreateStaffRequest(input: { room_or_area: string; detai
 
 export async function apiDecideStaffRequest(id: string, decision: "approved" | "rejected", comment: string): Promise<{ staffRequest: ServerStaffRequest }> {
   return apiReq("/api/staff-requests/" + encodeURIComponent(id) + "/decide", { method: "POST", body: { decision, comment } });
+}
+
+export async function apiSetAttendanceStartFromFirstClockIn(input: { uids?: string[]; allMissing?: boolean }): Promise<{ updated: number; skipped: number; results: Array<{ uid: string; status: string; attendanceStartsFrom?: string; reason?: string }> }> {
+  return apiReq("/api/attendance/start-from-first-clock-in", { method: "POST", body: input });
+}
+
+export async function apiGetPushConfig(): Promise<{ configured: boolean; vapidPublicKey: string | null }> {
+  return apiReq("/api/push/config");
+}
+
+export async function apiSubscribePush(subscription: { endpoint: string; keys: { p256dh: string; auth: string } }): Promise<{ subscribed: boolean; endpoint: string }> {
+  return apiReq("/api/push/subscribe", { method: "POST", body: subscription });
+}
+
+export async function apiUnsubscribePush(): Promise<{ deleted: boolean }> {
+  return apiReq("/api/push/subscribe", { method: "DELETE" });
 }

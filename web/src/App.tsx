@@ -59,7 +59,7 @@ import {
 import { DEFAULT_OT_CUTOFF, DEFAULT_SALARY_CUTOFF, payrollMonthForDate } from "./payrollCutoff";
 import { AttendanceHub, ClockCard, executeShiftClockIn } from "./screens/AttendanceScreens";
 import { LeaveModuleScreen } from "./screens/LeaveModuleScreen";
-import { leaveHeaderSubtitle, splitFromBalances } from "./leaveAdmin";
+import { splitFromBalances } from "./leaveAdmin";
 import { AdminSettingsWizard } from "./screens/AdminSettingsWizard";
 import {
   apiAcceptInvite,
@@ -128,6 +128,7 @@ import { autoDispatch, moveMainStore } from "./allocation";
 import { EndShiftCheck, selfAttendant } from "./screens/FloorStores";
 import { extractAssignedRoomNumber, resolveRoomAlertRoute } from "./roomAlerts";
 import { CameraSetupBanner } from "./components/CameraSetupBanner";
+import { PhoneAlertsBanner } from "./components/PhoneAlertsBanner";
 import { FloorTopUpScreen } from "./screens/FloorTopUpScreen";
 import { OnDutyScreen } from "./screens/OnDutyScreen";
 import {
@@ -840,6 +841,9 @@ export function App(){
                 end: String(sh.end_time || ""),
                 shiftType: (sh.overnight || String(sh.end_time || "") < String(sh.start_time || "") ? "night" : "day") as "day" | "night",
                 autoBreakMin: Number(sh.break_minutes ?? 60),
+                halfDay: Boolean(sh.halfDay ?? sh.half_day),
+                nightAllowance: Boolean(sh.nightAllowance ?? sh.night_allowance),
+                color: sh.color,
               })),
             }
           : { shiftDefs: [] }),
@@ -2174,7 +2178,7 @@ export function App(){
               ? { title: "Attendance Register", sub: "Monthly register and Month Lock" }
               : { title: "Shift & Roster", sub: "Shift details and monthly roster calendar" }
     : screen === "leave"
-      ? { ...SCREEN_META.leave, sub: leaveHeaderSubtitle(sa, meId) }
+      ? { ...SCREEN_META.leave, sub: "" }
     : screen === "floor_topup"
       ? { title: "Floor Linen Store Top-Up", sub: "Assigned linen store top-up" }
       : screen === "holidays" && !SHOW_PUBLIC_HOLIDAYS_UI
@@ -2383,6 +2387,7 @@ export function App(){
 )}
 
         <CameraSetupBanner onToast={pushToast} />
+        {screen === "home" && hub === "personal" && <PhoneAlertsBanner onToast={pushToast} />}
 
         {/* Main Content */}
         <main className="app-main">

@@ -162,6 +162,8 @@ export interface MyoaEnv {
   MYOA_CRON_SECRET?: string;
   EZEE_SYNC_TOKEN?: string;
   TEST_RIG_ENABLED?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
 }
 
 /** GR-106: MyOA shows staff nicknames. Falls back to the legal/full name only when no nickname is set. */

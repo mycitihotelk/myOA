@@ -336,14 +336,17 @@ export function StaffShiftManager({ sa, setSa, staff, onToast }: P) {
             {dates.map((date) => {
               const code = cellCode(selected, byDate.get(date), sa.adminCfg.shiftDefs);
               const onDuty = !isOffCode(code);
+              const shiftColor = onDuty ? sa.adminCfg.shiftDefs.find((s) => s.code === code)?.color : undefined;
               return (
                 <button
                   key={date}
                   type="button"
                   className={"duty-cal-day " + (onDuty ? "on-duty" : "off-day")}
                   data-duty={onDuty ? "on" : "off"}
+                  data-shift-color={shiftColor || ""}
                   data-testid={"staff-shift-cell-" + selected.id + "-" + date}
                   onClick={() => openCell(selected, date)}
+                  style={shiftColor ? { background: shiftColor } : undefined}
                 >
                   <span>{Number(date.slice(8, 10))}</span>
                   <small className="duty-cal-time">{code || "—"}</small>

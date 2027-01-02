@@ -57,6 +57,7 @@ runSuite("manage-shifts-rbac", "node", ["--experimental-strip-types", "tests/man
 runSuite("staff-shift-manager", "node", ["--experimental-strip-types", "tests/staff-shift-manager.test.mjs"], serverDir);
 runSuite("attendance-parity-wave1", "node", ["--experimental-strip-types", "tests/attendance-parity-wave1.test.mjs"], serverDir);
 runSuite("attendance-parity-wave2", "node", ["--experimental-strip-types", "tests/attendance-parity-wave2.test.mjs"], serverDir);
+runSuite("attendance-parity-wave3", "node", ["--experimental-strip-types", "tests/attendance-parity-wave3.test.mjs"], serverDir);
 runSuite("cloudflare-test-rig", "node", ["--experimental-strip-types", "tests/cloudflare-test-rig.test.ts"], serverDir);
 runSuite(
   "audit-independent-api",
@@ -84,6 +85,7 @@ runSuite("manage-shifts UI", "node", ["tests/manage-shifts-ui.test.mjs"], repoRo
 runSuite("staff-shift-manager UI", "node", ["tests/staff-shift-manager-ui.test.mjs"], repoRoot);
 runSuite("attendance-parity-wave1 UI", "node", ["tests/attendance-parity-wave1-ui.test.mjs"], repoRoot);
 runSuite("attendance-parity-wave2 UI", "node", ["tests/attendance-parity-wave2-ui.test.mjs"], repoRoot);
+runSuite("attendance-parity-wave3 UI", "node", ["tests/attendance-parity-wave3-ui.test.mjs"], repoRoot);
 runSuite("ot form UI", "node", ["--experimental-strip-types", "tests/ot-form-ui.test.mjs"], repoRoot);
 runSuite("standalone floor top-up", "node", ["tests/floor-topup-standalone.test.mjs"], repoRoot);
 runSuite("cron-worker", "npm", ["test"], path.join(root, "cron-worker"));

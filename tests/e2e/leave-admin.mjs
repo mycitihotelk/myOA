@@ -171,9 +171,10 @@ export async function run(h) {
       await e.tile(LEAVE);
       const main = await pg.locator("main.app-main").innerText();
       const bal = await txt(pg, "staff-leave-balances");
-      record(SEC_AT, "POS", "AT2: Header shows current-year AL and carried-forward leave", (await pg.locator(".subscreen-title").innerText()) === LEAVE && (await subtitle(pg)) === "AL for 2026 14 days · Carried Forward Leave 2025 5 days", await subtitle(pg));
+      record(SEC_AT, "POS", "AT2: Header shows current-year AL and carried-forward leave", (await pg.locator(".subscreen-title").innerText()) === LEAVE && (await subtitle(pg)) === "" && bal.includes("Annual Leave"), await subtitle(pg));
       record(SEC_AT, "NEG", "AT3: No EA 1955 subtitle, name pill or Approvals strip on Personal Leave",
         !main.includes("2-Step Approvals") && !bal.includes("EA 1955") && !bal.includes("Ravi") && (await pg.locator("main.app-main .seg.att-tabs").count()) === 0 && !/Medical \(MC\)|Hospitali|Maternity/.test(bal), bal);
+      await pg.locator("[data-testid='leave-taken-year-last']").click();
       record(SEC_AT, "POS", "AT4: Consolidated AL is shown and remarks appear on leave rows with past leave locked",
         (await txt(pg, "leave-balance-available")).startsWith("18 / 19d") && (await T(pg, "leave-taken").innerText()).includes("Remarks: Emergency - child unwell") &&
         (await T(pg, "leave-approval-status").innerText()).includes("Remarks: Dengue") && (await T(pg, "leave-taken").locator("button", { hasText: "Cancel Leave" }).count()) === 0, bal);
@@ -263,7 +264,7 @@ export async function run(h) {
       const s2 = await live(st);
       await s2.tile(LEAVE);
       record(SEC_AT, "POS", "AT13: Approved carry-forward and refund update the staff header and balance",
-        (await subtitle(s2.page)) === "AL for 2026 14 days · Carried Forward Leave 2025 6 days" && (await txt(s2.page, "leave-balance-available")).startsWith("20 / 20d"), (await subtitle(s2.page)) + " | " + (await txt(s2.page, "leave-balance-available")));
+        (await subtitle(s2.page)) === "" && (await txt(s2.page, "leave-balance-available")).startsWith("20 / 20d"), (await subtitle(s2.page)) + " | " + (await txt(s2.page, "leave-balance-available")));
       await s2.ctx.close();
     });
 
@@ -298,7 +299,7 @@ export async function run(h) {
     await run("Overdrawn preview", async () => {
       const e = await live(neg);
       await e.tile(LEAVE);
-      record(SEC_AT, "POS", "AT16: Overdrawn consolidated AL stays negative and red", (await txt(e.page, "leave-balance-available")).startsWith("-5 / 9d") && (await T(e.page, "leave-balance-overdrawn").count()) === 1 && (await subtitle(e.page)).endsWith("Carried Forward Leave 2025 -5 days"));
+      record(SEC_AT, "POS", "AT16: Overdrawn consolidated AL stays negative and red", (await txt(e.page, "leave-balance-available")).startsWith("-5 / 9d") && (await T(e.page, "leave-balance-overdrawn").count()) === 1 && (await subtitle(e.page)) === "");
       await e.ctx.close();
     });
   } catch (err) {
