@@ -48,6 +48,13 @@ import {
   postAnnouncement,
   updateSetting,
 } from "./notifications.ts";
+import { setAttendanceStartFromFirstClockIn } from "./attendance-start.ts";
+import {
+  deletePushSubscription,
+  parsePushSubscription,
+  savePushSubscription,
+  stripInternalSettings,
+} from "./settings.ts";
 import {
   assignOrUpdateRoomTask,
   claimHousekeepingTask,
@@ -132,8 +139,9 @@ export interface RouterEnv {
   cronSecret?: string;
   ezeeSyncToken?: string;
   backupSigningSecret?: string;
-  /** Strictly read-only binding to myciti-revenue-apac (otb_versions). */
   revenueDb?: SqlDatabase;
+  vapidPublicKey?: string;
+  vapidPrivateKey?: string;
 }
 
 const ALLOWED_CORS_ORIGINS = new Set([
@@ -497,6 +505,29 @@ export async function handleRequest(
     if (method === "GET" && path === "/api/attendance/failures") {
       return json(request, { failures: await listClockFailures(db, actor, url.searchParams.get("department"), opsScope) });
     }
+    if (method === "POST" && path === "/api/attendance/start-from-first-clock-in") {
+      const body = await readJson<{ uids?: unknown; allMissing?: unknown; all_missing?: unknown }>(request);
+      const uids = Array.isArray(body.uids) ? body.uids.map((u) => String(u)) : undefined;
+      const allMissing = body.allMissing === true || body.all_missing === true;
+      return json(request, await setAttendanceStartFromFirstClockIn(db, actor, { uids, allMissing }, now, opsScope));
+    }
+    if (method === "GET" && path === "/api/push/config") {
+      const vapidPublicKey = String(env.vapidPublicKey || "").trim();
+      if (!vapidPublicKey) {
+        console.error("push.config_missing_vapid_public_key");
+        return json(request, { configured: false, vapidPublicKey: null });
+      }
+      return json(request, { configured: true, vapidPublicKey });
+    }
+    if (method === "POST" && path === "/api/push/subscribe") {
+      const body = await readJson<Record<string, unknown>>(request);
+      const subscription = parsePushSubscription(body);
+      const saved = await savePushSubscription(db, actor.uid, subscription, now);
+      return json(request, { subscribed: true, endpoint: saved.endpoint });
+    }
+    if (method === "DELETE" && path === "/api/push/subscribe") {
+      return json(request, await deletePushSubscription(db, actor.uid, now));
+    }
 
     // Shifts, Rosters, Holidays & Month Locks
     if (method === "GET" && path === "/api/shifts") {
@@ -527,6 +558,9 @@ export async function handleRequest(
         breakMinutes: breakRaw === undefined ? undefined : Number(breakRaw),
         overnight: toBool(pick("overnight")),
         active: toBool(pick("active")),
+        halfDay: toBool(pick("halfDay", "half_day")),
+        nightAllowance: toBool(pick("nightAllowance", "night_allowance")),
+        color: pick("color") as string | undefined,
       };
       const code = body.code.trim().toUpperCase();
       const existed = code ? await db.first<{ code: string; active: number }>("SELECT code, active FROM shifts WHERE tenant_id = ? AND code = ?", [opsScope.tenantId, code]) : null;
@@ -1108,7 +1142,7 @@ export async function handleRequest(
         for (const key of ["hotel_wifi_ips", "hotel_wifi_last_sync_at", "hotel_wifi_synced_ip"]) delete settings[key];
       }
       if (!canViewStatutoryLeaveEntitlements(actor)) delete settings[LABOR_LAW_LEAVE_KEY];
-      return json(request, { settings });
+      return json(request, { settings: stripInternalSettings(settings) });
     }
     if (method === "PUT" && path === "/api/settings") {
       const body = await readJson<{ key: string; value: unknown }>(request);

@@ -123,6 +123,7 @@ export function LeaveModuleScreen({ sa, setSa, state, setState, staff, onToast, 
   const [from, setFrom] = useState(() => (isLiveServerMode() ? klDateOffset(0) : "2026-12-22"));
   const [to, setTo] = useState(() => (isLiveServerMode() ? klDateOffset(0) : "2026-12-22"));
   const [halfDay, setHalfDay] = useState<"Full Day" | "AM Half-Day" | "PM Half-Day">("Full Day");
+  const [takenYear, setTakenYear] = useState(() => Number(klDateOffset(0).slice(0, 4)));
   const [reason, setReason] = useState("");
   const [mcUploaded, setMcUploaded] = useState<string | null>(null);
   const [mcPhoto, setMcPhoto] = useState<CapturedPhoto | null>(null);
@@ -997,9 +998,12 @@ export function LeaveModuleScreen({ sa, setSa, state, setState, staff, onToast, 
             const mine = sa.leaves.filter((l) => l.staffId === meId);
             const isPending = (l: LeaveReq) => l.status === "Pending HOD" || l.status === "Pending HM";
             const status = mine.filter((l) => isPending(l) || (l.status === "Approved" && today < l.from)).sort((a, b) => a.from.localeCompare(b.from));
-            const taken = mine.filter((l) => l.status === "Approved" && today >= l.from).sort((a, b) => b.from.localeCompare(a.from));
-            const takenDays = taken.reduce((sum, l) => sum + (Number(l.days) || 0), 0);
-            const takenDaysLabel = Number.isInteger(takenDays) ? String(takenDays) : String(Math.round(takenDays * 10) / 10);
+            const currentYear = Number(klDateOffset(0).slice(0, 4));
+            const lastYear = currentYear - 1;
+            const takenWindow = mine.filter((l) => l.status === "Approved" && today >= l.from && (Number(String(l.from).slice(0, 4)) === currentYear || Number(String(l.from).slice(0, 4)) === lastYear));
+            const daysForYear = (year: number) => takenWindow.filter((l) => Number(String(l.from).slice(0, 4)) === year).reduce((sum, l) => sum + (Number(l.days) || 0), 0);
+            const formatDays = (n: number) => (Number.isInteger(n) ? String(n) : String(Math.round(n * 10) / 10));
+            const taken = takenWindow.filter((l) => Number(String(l.from).slice(0, 4)) === takenYear).sort((a, b) => b.from.localeCompare(a.from));
             const closed = mine.filter((l) => l.status === "Rejected" || l.status === "Cancelled").sort((a, b) => b.from.localeCompare(a.from));
             const row = (l: LeaveReq, muted = false) => (
               <div key={l.id} className="row" data-testid="my-leave-row" style={{ padding: "8px 0", borderTop: "1px solid #e3ebf6", alignItems: "flex-start", opacity: muted ? 0.65 : 1 }}>
@@ -1039,7 +1043,15 @@ export function LeaveModuleScreen({ sa, setSa, state, setState, staff, onToast, 
                   {status.map((l) => row(l))}
                 </div>
                 <div className="box" data-testid="leave-taken">
-                  <h3 className="h3">{tx("Leave Taken (")}{takenDaysLabel} {tx("days)")}</h3>
+                  <h3 className="h3">{tx("Leave Taken")}</h3>
+                  <div className="row-start" data-testid="leave-taken-years" style={{ gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
+                    <button type="button" className={"btn sm " + (takenYear === currentYear ? "blue" : "grey")} data-testid="leave-taken-year-current" onClick={() => setTakenYear(currentYear)}>
+                      {currentYear} ({formatDays(daysForYear(currentYear))} {tx("days")})
+                    </button>
+                    <button type="button" className={"btn sm " + (takenYear === lastYear ? "blue" : "grey")} data-testid="leave-taken-year-last" onClick={() => setTakenYear(lastYear)}>
+                      {lastYear} ({formatDays(daysForYear(lastYear))} {tx("days")})
+                    </button>
+                  </div>
                   {taken.length === 0 && <div className="small">{tx("No leave taken yet.")}</div>}
                   {taken.map((l) => row(l))}
                 </div>

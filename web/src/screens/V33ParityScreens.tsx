@@ -1,4 +1,4 @@
-import { apiAckAnnouncement, apiCreatePasswordReset, apiDeleteAnnouncement, apiExportBackup, apiGetSettings, apiListClockFailures, apiPostAnnouncement, apiUpdateSetting } from "../apiClient";
+import { apiAckAnnouncement, apiCreatePasswordReset, apiDeleteAnnouncement, apiExportBackup, apiGetSettings, apiListClockFailures, apiPostAnnouncement, apiSetAttendanceStartFromFirstClockIn, apiUpdateSetting } from "../apiClient";
 import React, { useEffect, useState } from "react";
 import { apiDeleteHoliday, apiListHolidays, apiSaveHoliday, apiUpdateHoliday, isLiveServerMode } from "../apiClient";
 import { DeptName, StaffProfile, displayName, shownStaffName, nicknameText } from "../types";
@@ -470,6 +470,10 @@ export function V33AdminOpsPanel({ sa, setSa, staff, onToast }: P) {
   const [pwdStaffId, setPwdStaffId] = useState(sa.people[0]?.id || (isLiveServerMode() ? "" : "att-0007"));
   const [startStaffId, setStartStaffId] = useState(() => (isLiveServerMode() ? "" : "att-0008"));
   const [startDate, setStartDate] = useState("");
+  const [bulkStartIds, setBulkStartIds] = useState<string[]>([]);
+  const [bulkAllMissing, setBulkAllMissing] = useState(true);
+  const [bulkStartBusy, setBulkStartBusy] = useState(false);
+  const [bulkStartResult, setBulkStartResult] = useState("");
   const hodResetOnly = isDeptHod(staff.role) && staff.role !== "hm" && staff.role !== "hr" && staff.role !== "admin" && staff.role !== "superuser";
   const resetPeople = sa.people.filter((p) => {
     if (!hodResetOnly) return true;
@@ -590,6 +594,55 @@ export function V33AdminOpsPanel({ sa, setSa, staff, onToast }: P) {
       auditLogs: [{ id: "aud-" + Date.now(), module: "Admin", action: "Attendance Start Date Updated", detail: displayName(target) + " starts from " + (startDate || "cleared") + " (prior days marked NS)", by: staff.shortLabel, dept: staff.dept, at: nowShortTime() }, ...p.auditLogs],
     }));
     onToast("Saved Attendance Start Date (" + startDate + ") for " + displayName(target));
+  };
+
+  const applyBulkStartDates = async () => {
+    if (bulkStartBusy) {
+      console.error("attendance_start.bulk_already_in_progress");
+      return;
+    }
+    setBulkStartBusy(true);
+    setBulkStartResult("");
+    try {
+      if (!isLiveServerMode()) {
+        const selected = bulkAllMissing
+          ? sa.people.filter((p) => p.active !== false && !p.attendanceStartsFrom)
+          : sa.people.filter((p) => bulkStartIds.includes(p.id) && !p.attendanceStartsFrom);
+        if (selected.length === 0) {
+          console.error("attendance_start.bulk_preview_none_selected");
+          setBulkStartResult(tx("Updated") + " 0 · " + tx("skipped") + " 0");
+          onToast(tx("Updated") + " 0");
+          return;
+        }
+        console.error("attendance_start.bulk_preview_no_ledger");
+        setBulkStartResult(tx("Updated") + " 0 · " + tx("skipped") + " " + selected.length);
+        onToast(tx("Updated") + " 0 · " + tx("skipped") + " " + selected.length);
+        return;
+      }
+      const res = await apiSetAttendanceStartFromFirstClockIn(
+        bulkAllMissing ? { allMissing: true } : { uids: bulkStartIds },
+      );
+      if (!res || typeof res.updated !== "number") {
+        console.error("attendance_start.bulk_invalid_response", res);
+        onToast(tx("Could not set attendance start dates."));
+        return;
+      }
+      const updatedMap = new Map((res.results || []).filter((r) => r.status === "updated" && r.attendanceStartsFrom).map((r) => [r.uid, r.attendanceStartsFrom as string]));
+      if (updatedMap.size > 0) {
+        setSa((p) => ({
+          ...p,
+          people: p.people.map((x) => (updatedMap.has(x.id) || (x.uid && updatedMap.has(x.uid)) ? { ...x, attendanceStartsFrom: updatedMap.get(x.id) || updatedMap.get(x.uid || "") } : x)),
+        }));
+      }
+      const msg = tx("Updated") + " " + res.updated + " · " + tx("skipped") + " " + res.skipped;
+      setBulkStartResult(msg);
+      onToast(msg);
+    } catch (err) {
+      console.error("attendance_start.bulk_failed", err instanceof Error ? err.message : String(err));
+      onToast(err instanceof Error ? err.message : tx("Could not set attendance start dates."));
+    } finally {
+      setBulkStartBusy(false);
+    }
   };
 
   const triggerD1Backup = async () => {
@@ -778,6 +831,29 @@ export function V33AdminOpsPanel({ sa, setSa, staff, onToast }: P) {
           <input className="inp" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
         </div>
         <button className="btn outline full" style={{ marginTop: 8 }} onClick={saveStartDate}>{tx("Save Attendance Start Date")}</button>
+        <div data-testid="attendance-start-bulk" style={{ marginTop: 10 }}>
+          <label className="small" style={{ display: "flex", alignItems: "center", gap: 4, marginBottom: 6 }}>
+            <input type="checkbox" data-testid="attendance-start-bulk-all-missing" checked={bulkAllMissing} onChange={(e) => setBulkAllMissing(e.target.checked)} /> {tx("All missing")}
+          </label>
+          {!bulkAllMissing && (
+            <div data-testid="attendance-start-bulk-select" style={{ maxHeight: 140, overflowY: "auto", marginBottom: 6 }}>
+              {sa.people.filter((p) => p.active !== false).map((b) => (
+                <label key={b.id} className="small" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={bulkStartIds.includes(b.id)}
+                    onChange={(e) => setBulkStartIds((prev) => (e.target.checked ? [...prev, b.id] : prev.filter((id) => id !== b.id)))}
+                  />
+                  {displayName(b)}{b.attendanceStartsFrom ? " (" + b.attendanceStartsFrom + ")" : ""}
+                </label>
+              ))}
+            </div>
+          )}
+          <button className="btn blue full" data-testid="attendance-start-bulk-btn" disabled={bulkStartBusy || (!bulkAllMissing && bulkStartIds.length === 0)} onClick={() => void applyBulkStartDates()}>
+            {tx("Set from first clock-in (Bulk)")}
+          </button>
+          {bulkStartResult && <div className="small" data-testid="attendance-start-bulk-result" style={{ marginTop: 6 }}>{bulkStartResult}</div>}
+        </div>
       </div>
 
       <div className="box" data-testid="clock-failure-log">

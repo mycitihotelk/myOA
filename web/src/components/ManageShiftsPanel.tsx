@@ -20,6 +20,26 @@ import {
 } from "../apiClient";
 
 const SHIFT_DEPARTMENTS = ["Housekeeping", "Front Office", "Maintenance", "Management", "HR", "Accounts"] as const;
+const SHIFT_COLORS = [
+  { value: "#dbeafe", label: "Blue" },
+  { value: "#dcfce7", label: "Green" },
+  { value: "#fef3c7", label: "Amber" },
+  { value: "#fee2e2", label: "Red" },
+  { value: "#eef2f7", label: "Grey" },
+  { value: "#ede9fe", label: "Violet" },
+] as const;
+
+export function paidHoursPreview(start: string, end: string, overnight: boolean, breakMinutes: number): number {
+  const [sh, sm] = String(start || "00:00").split(":").map(Number);
+  const [eh, em] = String(end || "00:00").split(":").map(Number);
+  if (![sh, sm, eh, em].every((n) => Number.isFinite(n))) return 0;
+  const startMin = sh * 60 + sm;
+  const endMin = eh * 60 + em;
+  const overnightFlag = overnight || (end && start && end < start);
+  const duration = overnightFlag ? 24 * 60 - startMin + endMin : endMin - startMin;
+  const paid = Math.max(0, duration - (Number(breakMinutes) || 0));
+  return Math.round((paid / 60) * 100) / 100;
+}
 
 interface ShiftManageRow {
   code: string;
@@ -30,6 +50,9 @@ interface ShiftManageRow {
   breakMinutes: number;
   overnight: boolean;
   active: boolean;
+  halfDay: boolean;
+  nightAllowance: boolean;
+  color: string;
 }
 
 function assignedRoles(sa: StaffAppState): string[] {
@@ -78,6 +101,9 @@ function serverShiftToRow(sh: ServerShift): ShiftManageRow {
     breakMinutes: Number(sh.break_minutes ?? 60),
     overnight: Boolean(sh.overnight) || String(sh.end_time || "") < String(sh.start_time || ""),
     active: Number(sh.active ?? 1) === 1,
+    halfDay: Boolean(sh.halfDay ?? sh.half_day),
+    nightAllowance: Boolean(sh.nightAllowance ?? sh.night_allowance),
+    color: String(sh.color || SHIFT_COLORS[0].value),
   };
 }
 
@@ -91,6 +117,9 @@ function shiftDefToRow(d: AdminConfig["shiftDefs"][number]): ShiftManageRow {
     breakMinutes: d.autoBreakMin,
     overnight: d.shiftType === "night",
     active: true,
+    halfDay: Boolean(d.halfDay),
+    nightAllowance: Boolean(d.nightAllowance),
+    color: d.color || SHIFT_COLORS[0].value,
   };
 }
 
@@ -98,7 +127,7 @@ function shiftRowToDef(r: ShiftManageRow): AdminConfig["shiftDefs"][number] {
   const dept = (r.department === "Housekeeping" || r.department === "Front Office" || r.department === "Maintenance" || r.department === "Accounts"
     ? r.department
     : "Admin & Finance") as AdminConfig["shiftDefs"][number]["dept"];
-  return { code: r.code, name: r.name, dept, start: r.start, end: r.end, shiftType: r.overnight ? "night" : "day", autoBreakMin: r.breakMinutes };
+  return { code: r.code, name: r.name, dept, start: r.start, end: r.end, shiftType: r.overnight ? "night" : "day", autoBreakMin: r.breakMinutes, halfDay: r.halfDay, nightAllowance: r.nightAllowance, color: r.color };
 }
 
 export function ManageShiftsPanel({
@@ -137,6 +166,9 @@ export function ManageShiftsPanel({
   const [fEnd, setFEnd] = useState("17:00");
   const [fBreak, setFBreak] = useState(60);
   const [fOvernight, setFOvernight] = useState(false);
+  const [fHalfDay, setFHalfDay] = useState(false);
+  const [fNightAllowance, setFNightAllowance] = useState(false);
+  const [fColor, setFColor] = useState<string>(SHIFT_COLORS[0].value);
   const [fActive, setFActive] = useState(true);
   const [formError, setFormError] = useState("");
   const [deactRow, setDeactRow] = useState<ShiftManageRow | null>(null);
@@ -189,6 +221,9 @@ export function ManageShiftsPanel({
     setFEnd("17:00");
     setFBreak(60);
     setFOvernight(false);
+    setFHalfDay(false);
+    setFNightAllowance(false);
+    setFColor(SHIFT_COLORS[0].value);
     setFActive(true);
     setFormError("");
   };
@@ -207,6 +242,9 @@ export function ManageShiftsPanel({
     setFEnd(r.end);
     setFBreak(r.breakMinutes);
     setFOvernight(r.overnight);
+    setFHalfDay(r.halfDay);
+    setFNightAllowance(r.nightAllowance);
+    setFColor(r.color || SHIFT_COLORS[0].value);
     setFActive(r.active);
     setFormError("");
     setFormOpen(true);
@@ -230,7 +268,7 @@ export function ManageShiftsPanel({
     if (!Number.isInteger(brk) || brk < 0 || brk > 240) return setFormError("Break minutes must be between 0 and 240.");
     if (!editingCode && rows.some((r) => r.code.toUpperCase() === code)) return setFormError("Shift code " + code + " already exists. Use Edit instead.");
     setFormError("");
-    const row: ShiftManageRow = { code, name, department, start: fStart, end: fEnd, breakMinutes: brk, overnight: fOvernight, active: editingCode ? fActive : true };
+    const row: ShiftManageRow = { code, name, department, start: fStart, end: fEnd, breakMinutes: brk, overnight: fOvernight, active: editingCode ? fActive : true, halfDay: fHalfDay, nightAllowance: fNightAllowance, color: fColor };
     setBusy(true);
     try {
       if (live) {
@@ -242,6 +280,9 @@ export function ManageShiftsPanel({
           endTime: fEnd,
           breakMinutes: brk,
           overnight: fOvernight,
+          halfDay: fHalfDay,
+          nightAllowance: fNightAllowance,
+          color: fColor,
           ...(editingCode ? { active: fActive } : {}),
         });
         await reloadLive();
@@ -321,7 +362,7 @@ export function ManageShiftsPanel({
     try {
       if (live) {
         if (active) {
-          await apiSaveShift({ code: r.code, name: r.name, department: r.department, startTime: r.start, endTime: r.end, breakMinutes: r.breakMinutes, overnight: r.overnight, active: true });
+          await apiSaveShift({ code: r.code, name: r.name, department: r.department, startTime: r.start, endTime: r.end, breakMinutes: r.breakMinutes, overnight: r.overnight, halfDay: r.halfDay, nightAllowance: r.nightAllowance, color: r.color, active: true });
         } else {
           await apiDeactivateShift(r.code);
         }
@@ -412,6 +453,32 @@ export function ManageShiftsPanel({
             <label className="small" style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <input type="checkbox" data-testid="shift-form-overnight" checked={fOvernight} onChange={(e) => setFOvernight(e.target.checked)} /> {tx("Overnight (ends next day)")}
             </label>
+            <label className="small" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <input type="checkbox" data-testid="shift-form-half-day" checked={fHalfDay} onChange={(e) => setFHalfDay(e.target.checked)} /> {tx("Half day")}
+            </label>
+            <label className="small" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <input type="checkbox" data-testid="shift-form-night-allowance" checked={fNightAllowance} onChange={(e) => setFNightAllowance(e.target.checked)} /> {tx("Night allowance")}
+            </label>
+          </div>
+          <div style={{ marginTop: 8 }}>
+            <label className="small">{tx("Shift colour")}</label>
+            <div className="row-start" data-testid="shift-form-color" style={{ gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+              {SHIFT_COLORS.map((c) => (
+                <button
+                  key={c.value}
+                  type="button"
+                  className={"btn sm " + (fColor === c.value ? "blue" : "grey")}
+                  data-testid={"shift-form-color-" + c.label.toLowerCase()}
+                  onClick={() => setFColor(c.value)}
+                  style={{ background: c.value }}
+                >
+                  {tx(c.label)}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="small" data-testid="shift-form-paid-hours" style={{ marginTop: 8 }}>
+            {tx("Paid hours preview")}: {paidHoursPreview(fStart, fEnd, fOvernight, Number(fBreak) || 0)}
           </div>
           {editingCode && !rows.find((r) => r.code === editingCode)?.active && (
             <label className="small" style={{ display: "flex", alignItems: "center", gap: 4, marginTop: 4 }}>

@@ -413,6 +413,9 @@ export interface ShiftDef {
   end: string;
   shiftType: "day" | "night";
   autoBreakMin: number;
+  halfDay?: boolean;
+  nightAllowance?: boolean;
+  color?: string;
 }
 
 export interface PublicHoliday {

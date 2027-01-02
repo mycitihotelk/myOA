@@ -5,6 +5,14 @@ import { canAccessDepartment, canLockMonth, canManageRoster, hasRole, isAdminLik
 import { loadHolidayMap, type HolidayMap } from "./holidays.ts";
 import { createNotification, getSettings } from "./notifications.ts";
 import {
+  loadShiftExtrasMap,
+  normalizeShiftExtras,
+  paidHoursFromShift,
+  saveShiftExtras,
+  shiftsHaveExtraColumns,
+  type ShiftExtras,
+} from "./settings.ts";
+import {
   cycleBoundsForPeriod,
   DEFAULT_SALARY_CUTOFF,
   parseCutoffDays,
@@ -33,6 +41,12 @@ export interface ShiftRow {
   active: number;
   created_at: string;
   updated_at: string;
+  half_day?: number;
+  night_allowance?: number;
+  color?: string;
+  halfDay?: boolean;
+  nightAllowance?: boolean;
+  paidHours?: number;
 }
 
 export interface RosterRow {
@@ -193,6 +207,58 @@ export interface ShiftUpsertInput {
   breakMinutes?: number;
   overnight?: boolean;
   active?: boolean;
+  halfDay?: boolean;
+  nightAllowance?: boolean;
+  color?: string;
+}
+
+async function extrasForShift(db: SqlDatabase, row: ShiftRow): Promise<ShiftExtras> {
+  const hasColumns = await shiftsHaveExtraColumns(db);
+  if (hasColumns) {
+    return normalizeShiftExtras({
+      halfDay: Number(row.half_day ?? 0) === 1,
+      nightAllowance: Number(row.night_allowance ?? 0) === 1,
+      color: row.color,
+    });
+  }
+  const map = await loadShiftExtrasMap(db);
+  return normalizeShiftExtras(map[row.code]);
+}
+
+async function withShiftExtras(db: SqlDatabase, row: ShiftRow): Promise<ShiftRow> {
+  const extras = await extrasForShift(db, row);
+  return {
+    ...row,
+    halfDay: extras.halfDay,
+    nightAllowance: extras.nightAllowance,
+    color: extras.color,
+    half_day: extras.halfDay ? 1 : 0,
+    night_allowance: extras.nightAllowance ? 1 : 0,
+    paidHours: paidHoursFromShift(row.start_time, row.end_time, row.overnight === 1, row.break_minutes),
+  };
+}
+
+async function persistShiftExtras(
+  db: SqlDatabase,
+  actor: SessionUser,
+  code: string,
+  extras: ShiftExtras,
+  now: Date,
+  scope: OpsTenantScope,
+): Promise<void> {
+  const hasColumns = await shiftsHaveExtraColumns(db);
+  if (hasColumns) {
+    const written = await sqlFromScope(db, scope).execute(
+      "UPDATE shifts SET half_day = ?, night_allowance = ?, color = ?, updated_at = ? WHERE tenant_id = ? AND code = ?",
+      [extras.halfDay ? 1 : 0, extras.nightAllowance ? 1 : 0, extras.color, now.toISOString(), scope.tenantId, code],
+    );
+    if (written.changes < 1) {
+      console.error("shift.extras_column_write_noop", code);
+      throw new Error("Failed to write shift extras columns");
+    }
+    return;
+  }
+  await saveShiftExtras(db, code, extras, actor.uid, now);
 }
 
 function hodOwnDepartmentOnly(actor: SessionUser): boolean {
@@ -260,6 +326,15 @@ export async function upsertShift(
     throw new ApiError(400, "INVALID_BREAK_MINUTES", "Break minutes must be less than total shift duration.");
   }
   const active = input.active === undefined ? (existing ? existing.active === 1 : true) : Boolean(input.active);
+  const existingExtras = existing ? await extrasForShift(db, existing) : undefined;
+  const extras = normalizeShiftExtras(
+    {
+      halfDay: input.halfDay,
+      nightAllowance: input.nightAllowance,
+      color: input.color,
+    },
+    existingExtras,
+  );
 
   const written = await sql.execute(
     `INSERT INTO shifts (tenant_id, code, name, department, start_time, end_time, break_minutes, overnight, active, created_at, updated_at)
@@ -276,18 +351,19 @@ export async function upsertShift(
     [scope.tenantId, code, name, department, startTime, endTime, breakMin, overnight ? 1 : 0, active ? 1 : 0, existing?.created_at ?? nowIso, nowIso],
   );
   if (written.changes < 1) throw new Error("Failed to write shift");
+  await persistShiftExtras(db, actor, code, extras, now, scope);
   await appendAuditLog(db, {
     actorId: actor.uid,
     actorRole: actor.role,
     action: existing ? "shift.update" : "shift.create",
     entityType: "shift",
     entityId: code,
-    details: { department, startTime, endTime, breakMinutes: breakMin, overnight, active },
+    details: { department, startTime, endTime, breakMinutes: breakMin, overnight, active, halfDay: extras.halfDay, nightAllowance: extras.nightAllowance, color: extras.color },
     at: nowIso,
   });
   const row = await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]);
   if (!row) throw new Error("Failed to read shift");
-  return omitTenantId(row as unknown as Record<string, unknown>) as unknown as ShiftRow;
+  return withShiftExtras(db, omitTenantId(row as unknown as Record<string, unknown>) as unknown as ShiftRow);
 }
 
 /** Soft-deactivate a shift (active = 0). The row is kept so historical roster rows keep their shift code and times. */
@@ -330,7 +406,7 @@ export async function deactivateShift(
   }
   const row = await sql.queryOne<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]);
   if (!row) throw new Error("Failed to read shift");
-  return omitTenantId(row as unknown as Record<string, unknown>) as unknown as ShiftRow;
+  return withShiftExtras(db, omitTenantId(row as unknown as Record<string, unknown>) as unknown as ShiftRow);
 }
 
 export async function listShifts(db: SqlDatabase, includeInactive = false, scope: OpsTenantScope = defaultOpsScope()): Promise<ShiftRow[]> {
@@ -338,7 +414,11 @@ export async function listShifts(db: SqlDatabase, includeInactive = false, scope
   const rows = includeInactive
     ? await sql.query<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? ORDER BY active DESC, code ASC", [scope.tenantId])
     : await sql.query<ShiftRow>("SELECT * FROM shifts WHERE tenant_id = ? AND active = 1 ORDER BY code ASC", [scope.tenantId]);
-  return rows.map((row) => omitTenantId(row as unknown as Record<string, unknown>) as unknown as ShiftRow);
+  const out: ShiftRow[] = [];
+  for (const row of rows) {
+    out.push(await withShiftExtras(db, omitTenantId(row as unknown as Record<string, unknown>) as unknown as ShiftRow));
+  }
+  return out;
 }
 
 // ============================================================================

@@ -29,6 +29,12 @@ import {
   type RosterDayEntry,
 } from "./rosters.ts";
 import type { Department, MyoaEnv, UserRecord } from "./types.ts";
+import { setAttendanceStartFromFirstClockIn } from "./attendance-start.ts";
+import {
+  deletePushSubscription,
+  parsePushSubscription,
+  savePushSubscription,
+} from "./settings.ts";
 
 interface OpsBindings {
   Bindings: MyoaEnv;
@@ -141,6 +147,38 @@ export function mountWorkforceRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
     return jsonResponse(request, { failures: await listClockFailures(db, actor, deptFilter, scope) });
   });
 
+  app.post("/api/attendance/start-from-first-clock-in", async (c) => {
+    const { db, actor, now, scope, request } = await withActor(c);
+    const raw = await readJsonObject(request);
+    const uids = Array.isArray(raw.uids) ? raw.uids.map((u) => String(u)) : undefined;
+    const allMissing = raw.allMissing === true || raw.all_missing === true;
+    return jsonResponse(request, await setAttendanceStartFromFirstClockIn(db, actor, { uids, allMissing }, now, scope));
+  });
+
+  app.get("/api/push/config", async (c) => {
+    const { request } = await withActor(c);
+    const vapidPublicKey = String(c.env?.VAPID_PUBLIC_KEY || deps.routerEnv?.vapidPublicKey || "").trim();
+    if (!vapidPublicKey) {
+      console.error("push.config_missing_vapid_public_key");
+      return jsonResponse(request, { configured: false, vapidPublicKey: null });
+    }
+    return jsonResponse(request, { configured: true, vapidPublicKey });
+  });
+
+  app.post("/api/push/subscribe", async (c) => {
+    const { db, actor, now, request } = await withActor(c);
+    const raw = await readJsonObject(request);
+    const subscription = parsePushSubscription(raw);
+    const saved = await savePushSubscription(db, actor.uid, subscription, now);
+    return jsonResponse(request, { subscribed: true, endpoint: saved.endpoint });
+  });
+
+  app.delete("/api/push/subscribe", async (c) => {
+    const { db, actor, now, request } = await withActor(c);
+    const result = await deletePushSubscription(db, actor.uid, now);
+    return jsonResponse(request, result);
+  });
+
   app.get("/api/shifts", async (c) => {
     const { db, actor, scope, request } = await withActor(c);
     const includeInactive = ["1", "true", "all"].includes(String(new URL(request.url).searchParams.get("includeInactive") ?? "").toLowerCase());
@@ -163,6 +201,9 @@ export function mountWorkforceRoutes(app: Hono<OpsBindings>, deps: OpsAppDeps): 
       breakMinutes: breakRaw === undefined ? undefined : Number(breakRaw),
       overnight: toBool(pick(raw, "overnight")),
       active: toBool(pick(raw, "active")),
+      halfDay: toBool(pick(raw, "halfDay", "half_day")),
+      nightAllowance: toBool(pick(raw, "nightAllowance", "night_allowance")),
+      color: pick(raw, "color") as string | undefined,
     };
     const code = body.code.trim().toUpperCase();
     const existed = code ? await scope.sql?.queryOne<{ code: string; active: number }>("SELECT code, active FROM shifts WHERE tenant_id = ? AND code = ?", [scope.tenantId, code]) ?? null : null;
