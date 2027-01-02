@@ -41,6 +41,102 @@ import { cutoffPeriod, DEFAULT_OT_CUTOFF, DEFAULT_SALARY_CUTOFF, parseCutoffDays
 import { tr } from "../i18nV33";
 import { SHOW_PUBLIC_HOLIDAYS_UI } from "../uiFlags";
 
+function BirthdaysAdminPanel({ sa, setSa, staff, onToast }: { sa: StaffAppState; setSa: React.Dispatch<React.SetStateAction<StaffAppState>>; staff: StaffProfile; onToast: (m: string) => void }) {
+  const people = sa.people.filter((p) => p.active !== false && p.role !== "admin" && p.role !== "superuser");
+  const [drafts, setDrafts] = useState<Record<string, string>>(() => Object.fromEntries(people.map((p) => [p.id, p.birthday || ""])));
+  const enabled = sa.birthdayAnnouncementsEnabled !== false;
+  const saveBirthday = (uid: string) => {
+    const value = String(drafts[uid] || "").trim();
+    void (async () => {
+      if (isLiveServerMode()) {
+        try {
+          await apiUpdateUser(uid, { birthdayMmdd: value || null });
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : "Could not save birthday.");
+          return;
+        }
+      }
+      setSa((p) => ({ ...p, people: p.people.map((x) => (x.id === uid ? { ...x, birthday: value || undefined } : x)) }));
+      onToast("Birthday saved.");
+    })();
+  };
+  const toggleAnnouncements = () => {
+    const next = !enabled;
+    void (async () => {
+      if (isLiveServerMode()) {
+        try {
+          await apiUpdateSetting("birthday_announcements_enabled", next);
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : "Could not update birthday announcements.");
+          return;
+        }
+      }
+      setSa((p) => ({ ...p, birthdayAnnouncementsEnabled: next }));
+      onToast(next ? "Birthday announcements enabled." : "Birthday announcements disabled.");
+    })();
+  };
+  return (
+    <div data-testid="birthdays-admin">
+      <div className="box">
+        <div className="row">
+          <strong>{tx("Birthday announcements")}</strong>
+          <button type="button" className={"btn sm " + (enabled ? "green" : "grey")} data-testid="birthday-announcements-toggle" onClick={toggleAnnouncements}>
+            {enabled ? tx("On") : tx("Off")}
+          </button>
+        </div>
+      </div>
+      <div className="box">
+        {people.map((p) => (
+          <div key={p.id} className="row" style={{ marginBottom: 6, gap: 6 }}>
+            <span>{displayName(p)}</span>
+            <input className="inp" type="date" data-testid={"birthday-edit-" + p.id} value={(drafts[p.id] || "").length === 5 ? "2024-" + drafts[p.id] : (drafts[p.id] || "")} onChange={(e) => setDrafts((d) => ({ ...d, [p.id]: e.target.value }))} />
+            <button type="button" className="btn blue sm" onClick={() => saveBirthday(p.id)}>{tx("Save birthday")}</button>
+          </div>
+        ))}
+      </div>
+      <ImportCsvXlsx template="staff_birthdays" sa={sa} setSa={setSa} staff={staff} onToast={onToast} />
+    </div>
+  );
+}
+
+function HodPasswordResetPanel({ sa, setSa, staff, onToast }: { sa: StaffAppState; setSa: React.Dispatch<React.SetStateAction<StaffAppState>>; staff: StaffProfile; onToast: (m: string) => void }) {
+  const people = sa.people.filter((p) => p.dept === staff.dept && p.role !== "admin" && p.role !== "superuser" && p.role !== "hm" && p.role !== "hr");
+  const [uid, setUid] = useState(people[0]?.id || "");
+  const [link, setLink] = useState("");
+  const issue = () => {
+    const target = people.find((p) => p.id === uid);
+    if (!target) {
+      onToast("Select a staff member in your department.");
+      return;
+    }
+    void (async () => {
+      if (!isLiveServerMode()) {
+        setLink("preview-reset");
+        onToast("Password reset link generated for " + displayName(target));
+        return;
+      }
+      try {
+        const res = await apiCreatePasswordReset({ uid: target.id });
+        const next = res.resetUrl || (res.token ? window.location.origin + "/?reset=" + encodeURIComponent(res.token) : "");
+        setLink(next);
+        setSa((p) => ({ ...p, people: p.people.map((x) => (x.id === target.id ? { ...x, passwordResetLink: next, mustChangePassword: true } : x)) }));
+        onToast("Password reset link generated for " + displayName(target));
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Could not issue password reset.");
+      }
+    })();
+  };
+  return (
+    <div className="box" data-testid="hod-password-resets">
+      <select className="sel" value={uid} onChange={(e) => setUid(e.target.value)}>
+        {people.map((p) => <option key={p.id} value={p.id}>{displayName(p)}</option>)}
+      </select>
+      <button type="button" className="btn amber sm" style={{ marginTop: 8 }} onClick={issue}>{tx("Issue Reset Link & Force Change")}</button>
+      {link && <div className="small" style={{ marginTop: 8 }}>{link}</div>}
+    </div>
+  );
+}
+
 function HodAwayPanel({ sa, setSa, onToast }: { sa: StaffAppState; setSa: React.Dispatch<React.SetStateAction<StaffAppState>>; onToast: (m: string) => void }) {
   const hods = sa.people.filter((p) => p.role === "hod");
   const away = new Set(sa.hodAwayUids || []);
@@ -431,7 +527,9 @@ type SectionKey =
   | "inventory"
   | "alarms"
   | "v33_ops"
-  | "maint_inventory";
+  | "maint_inventory"
+  | "birthdays"
+  | "hod_resets";
 
 const SECTIONS: { id: SectionKey; title: string; sub: string }[] = [
   { id: "general", title: "1. General & Languages", sub: "8 Attendance v33 languages + Admin-added languages + translation upload (Rule #10)" },
@@ -448,6 +546,8 @@ const SECTIONS: { id: SectionKey; title: string; sub: string }[] = [
   { id: "alarms", title: "10. Roster Alarms, Duties & D1 Schema", sub: "9 PM/10 PM alarms, duties, checklists, maint categories & D1 schema map (Rule #6)" },
   { id: "v33_ops", title: "11. Onboarding, Passwords, Diagnostics & Backup", sub: "Staff Invite Links, Password Reset, Attendance Start Date (NS), Clock Failure Log, v33 Policy & D1 Backup" },
   { id: "maint_inventory", title: "12. Maintenance Inventory (Admin Mode)", sub: "Strictly Maintenance Manager ONLY in Admin mode — edit spare parts & tools stock or add items" },
+  { id: "birthdays", title: "Birthdays", sub: "Edit staff birthdays, import birthdays, and turn birthday announcements on or off" },
+  { id: "hod_resets", title: "Department Password Resets", sub: "Issue one-time password reset links for staff in your department" },
 ];
 
 export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast, canImpersonate, onViewAsUser, canEditMaintInventory, currentUserId, onToggleUserActive, onDeleteUser }: Props) {
@@ -457,8 +557,8 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
   const hodOnlySetup = isDeptHod(staff.role) && !isFullAdminSetup;
   const maintOnlySetup = hodOnlySetup && isMaintManager;
   const visibleSections = hodOnlySetup
-    ? SECTIONS.filter((x) => x.id === "staff_shift_manager" || x.id === "shifts" || (isMaintManager && x.id === "maint_inventory"))
-    : SECTIONS.filter((x) => SHOW_PUBLIC_HOLIDAYS_UI || x.id !== "holidays");
+    ? SECTIONS.filter((x) => x.id === "staff_shift_manager" || x.id === "shifts" || x.id === "hod_resets" || (isMaintManager && x.id === "maint_inventory"))
+    : SECTIONS.filter((x) => (SHOW_PUBLIC_HOLIDAYS_UI || x.id !== "holidays") && x.id !== "hod_resets");
   const [openSec, setOpenSec] = useState<SectionKey | null>(null);
   const [newMaintName, setNewMaintName] = useState("");
   const [newMaintInvCat, setNewMaintInvCat] = useState("Electrical");
@@ -806,6 +906,14 @@ export function AdminSettingsWizard({ state, setState, sa, setSa, staff, onToast
           <StaffShiftManager sa={sa} setSa={setSa} staff={staff} onToast={onToast} />
         </div>
       );
+    }
+
+    if (openSec === "birthdays") {
+      return <BirthdaysAdminPanel sa={sa} setSa={setSa} staff={staff} onToast={onToast} />;
+    }
+
+    if (openSec === "hod_resets") {
+      return <HodPasswordResetPanel sa={sa} setSa={setSa} staff={staff} onToast={onToast} />;
     }
 
     if (openSec === "maint_inventory") {

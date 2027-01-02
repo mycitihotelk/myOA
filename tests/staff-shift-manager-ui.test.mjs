@@ -27,7 +27,7 @@ await esbuild.build({
     "import.meta.env.VITE_API_BASE": '""',
   },
 });
-fs.writeFileSync(path.join(tmpDir, "index.html"), `<!doctype html><html><body><div id="root"></div><script src="./app.js"></script></body></html>`);
+fs.writeFileSync(path.join(tmpDir, "index.html"), `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"></head><body><div id="root"></div><script src="./app.js"></script></body></html>`);
 
 const results = [];
 async function runTest(name, fn) {
@@ -66,6 +66,7 @@ async function withPage(fn) {
     "--disable-dev-shm-usage",
     "--remote-debugging-port=0",
     "--user-data-dir=" + userData,
+    "--window-size=390,844",
     "about:blank",
   ], { stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
@@ -117,6 +118,7 @@ async function withPage(fn) {
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
   await send("Runtime.enable", {}, sessionId);
   await send("Page.enable", {}, sessionId);
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true }, sessionId);
   const evaluate = async (expression) => {
     const out = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId);
     if (out.exceptionDetails) throw new Error(out.exceptionDetails.text || "evaluate failed");
@@ -131,6 +133,7 @@ async function withPage(fn) {
     };
     tick();
   })`);
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true }, sessionId);
   try {
     await fn({ evaluate });
   } finally {
@@ -214,20 +217,34 @@ await withPage(async ({ evaluate }) => {
       tick();
     })`);
     const hodGrid = await evaluate(`(() => {
-      const table = document.querySelector("[data-testid='staff-shift-grid'] table");
-      const headers = table ? [...table.querySelectorAll("thead th")].map((el) => el.innerText) : [];
-      const names = table ? [...table.querySelectorAll("tbody td.staff-shift-name")].map((el) => el.innerText) : [];
+      const grid = document.querySelector("[data-testid='staff-shift-grid'] .duty-cal-grid");
+      const dows = grid ? [...grid.querySelectorAll(".duty-cal-dow")].map((el) => el.innerText) : [];
+      const tiles = grid ? [...grid.querySelectorAll("button.duty-cal-day")] : [];
+      const pills = [...document.querySelectorAll("[data-testid^='staff-shift-pill-']")].map((el) => {
+        const style = getComputedStyle(el);
+        return { text: el.innerText.trim(), wrap: style.whiteSpace, width: el.getBoundingClientRect().width, height: el.getBoundingClientRect().height };
+      });
+      const person = document.querySelector("[data-testid='staff-shift-person']");
       return {
         month: document.querySelector("[data-testid='staff-shift-month']")?.textContent || "",
-        headers,
-        names,
+        monthPills: [...document.querySelectorAll("[data-testid^='staff-shift-month-']")].map((el) => el.innerText),
+        dows,
+        tileCount: tiles.length,
+        pills,
+        personText: person ? person.options[person.selectedIndex]?.text || "" : "",
         manage: Boolean(document.querySelector("[data-testid='manage-shifts-btn']")),
+        locked: Boolean(document.querySelector("[data-testid='staff-shift-dept-locked']")),
+        viewport: window.innerWidth,
       };
     })()`);
     assert.match(hodGrid.month, /^\d{4}-\d{2}$/);
-    assert.equal(hodGrid.headers[0].includes("Staff") || hodGrid.headers.length > 20, true);
-    assert.equal(hodGrid.names.includes("Siti"), true, hodGrid.names.join(","));
+    assert.equal(hodGrid.dows.length, 7, hodGrid.dows.join(","));
+    assert.equal(hodGrid.tileCount >= 28, true, "tiles=" + hodGrid.tileCount);
+    assert.equal(hodGrid.pills.some((p) => p.text === "Siti"), true, hodGrid.pills.map((p) => p.text).join(","));
+    assert.equal(hodGrid.pills.every((p) => p.wrap === "nowrap" && p.width > 24 && p.height < 48), true, JSON.stringify(hodGrid.pills));
     assert.equal(hodGrid.manage, true);
+    assert.equal(hodGrid.locked, true);
+    assert.equal(hodGrid.viewport, 390);
 
     await switchRole(evaluate, "Harvinder");
     const hmHome = await evaluate(`(() => {
@@ -258,12 +275,59 @@ await withPage(async ({ evaluate }) => {
     assert.equal(staffHome.hasTile, false, staffHome.tiles.join(" | "));
   });
 
+  await runTest("7-column Mon-Sun tile calendar renders at 390px without letter-by-letter names", async () => {
+    await switchRole(evaluate, "Farah");
+    await evaluate(`(() => {
+      const tile = [...document.querySelectorAll(".tile-card, .quick-tile")].find((el) => /Staff Shift Manager/.test(el.innerText));
+      if (!tile) throw new Error("Staff Shift Manager tile missing");
+      tile.click();
+    })()`);
+    await evaluate(`new Promise((resolve, reject) => {
+      const start = Date.now();
+      const tick = () => {
+        if (document.querySelector("[data-testid='staff-shift-grid'] .duty-cal-grid")) return resolve(true);
+        if (Date.now() - start > 8000) return reject(new Error("Tile calendar did not render"));
+        setTimeout(tick, 50);
+      };
+      tick();
+    })`);
+    const layout = await evaluate(`(() => {
+      const grid = document.querySelector("[data-testid='staff-shift-grid'] .duty-cal-grid");
+      const cols = grid ? getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean).length : 0;
+      const names = [...document.querySelectorAll("[data-testid^='staff-shift-pill-'], [data-testid='staff-shift-person'] option")].map((el) => el.innerText.trim());
+      const letterWrap = names.some((n) => n.includes("\\n") || /^[A-Za-z]$/.test(n));
+      return {
+        cols,
+        names,
+        letterWrap,
+        width: window.innerWidth,
+        legend: document.body.innerText.includes("On Duty") && document.body.innerText.includes("Off Day"),
+        monthPills: [...document.querySelectorAll(".month-pill")].map((el) => el.innerText),
+      };
+    })()`);
+    assert.equal(layout.width, 390);
+    assert.equal(layout.cols, 7, "columns=" + layout.cols);
+    assert.equal(layout.letterWrap, false, layout.names.join("|"));
+    assert.equal(layout.legend, true);
+    assert.equal(layout.monthPills.length, 3, layout.monthPills.join("|"));
+  });
+
   await runTest("clicking a cell opens the shift picker and saving updates the calendar cell", async () => {
     await switchRole(evaluate, "Farah");
     await evaluate(`(() => {
       const tile = [...document.querySelectorAll(".tile-card, .quick-tile")].find((el) => /Staff Shift Manager/.test(el.innerText));
       if (!tile) throw new Error("Staff Shift Manager tile missing");
       tile.click();
+    })()`);
+    await evaluate(`(() => {
+      const pill = document.querySelector("[data-testid='staff-shift-pill-att-0007']");
+      if (pill) pill.click();
+      const sel = document.querySelector("[data-testid='staff-shift-person']");
+      if (sel) {
+        const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+        desc.set.call(sel, "att-0007");
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      }
     })()`);
     await evaluate(`new Promise((resolve, reject) => {
       const start = Date.now();
@@ -310,7 +374,7 @@ await withPage(async ({ evaluate }) => {
       const start = Date.now();
       const tick = () => {
         const cell = document.querySelector("[data-testid='staff-shift-cell-att-0007-2026-12-21']");
-        if (cell && cell.textContent.trim() === "HK-NIGHT" && !document.querySelector("[data-testid='staff-shift-modal']")) return resolve(true);
+        if (cell && /HK-NIGHT/.test(cell.textContent) && !document.querySelector("[data-testid='staff-shift-modal']")) return resolve(true);
         if (Date.now() - start > 4000) return reject(new Error("Calendar cell did not update after save: " + (cell ? cell.textContent : "missing")));
         setTimeout(tick, 40);
       };
@@ -332,9 +396,9 @@ await withPage(async ({ evaluate }) => {
       };
     })()`);
     assert.equal(admin.openMaint, true);
-    assert.equal(admin.count, 13, "visible admin tiles=" + admin.count);
+    assert.equal(admin.count, 14, "visible admin tiles=" + admin.count);
     assert.equal(admin.staleNine, false, admin.text.slice(0, 400));
-    assert.match(admin.text, /13 Guided Setup Wizards/);
+    assert.match(admin.text, /14 Guided Setup Wizards/);
     assert.equal(admin.schema, true);
     assert.equal(Boolean(await evaluate(`Boolean(document.querySelector("[data-testid='admin-settings-tile-staff_shift_manager']"))`)), true);
 
@@ -351,7 +415,7 @@ await withPage(async ({ evaluate }) => {
       };
     })()`);
     assert.equal(maint.setupCard, true, maint.text.slice(0, 400));
-    assert.deepEqual(maint.tiles, ["admin-settings-tile-staff_shift_manager", "admin-settings-tile-shifts", "admin-settings-tile-maint_inventory"]);
+    assert.deepEqual(maint.tiles, ["admin-settings-tile-staff_shift_manager", "admin-settings-tile-shifts", "admin-settings-tile-maint_inventory", "admin-settings-tile-hod_resets"]);
     assert.equal(maint.schema, false);
     assert.equal(maint.staleNine, false);
     assert.equal(maint.openedSection12, false);
@@ -376,7 +440,7 @@ await withPage(async ({ evaluate }) => {
       };
     })()`);
     assert.equal(hodAdmin.restricted, false, hodAdmin.tiles.join(","));
-    assert.deepEqual(hodAdmin.tiles, ["admin-settings-tile-staff_shift_manager", "admin-settings-tile-shifts"]);
+    assert.deepEqual(hodAdmin.tiles, ["admin-settings-tile-staff_shift_manager", "admin-settings-tile-shifts", "admin-settings-tile-hod_resets"]);
     assert.equal(hodAdmin.schema, false);
     await evaluate(`document.querySelector("[data-testid='admin-settings-tile-staff_shift_manager'] button").click()`);
     await evaluate(`new Promise((resolve, reject) => {

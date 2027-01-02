@@ -3,7 +3,7 @@ import { addDays, ApiError, isValidHhMm, isValidIsoDate, klParts, pad2, type Sql
 import { defaultOpsScope, omitTenantId, opsEventKey, publishOpsEvent, rosterRowId, sqlFromScope, type OpsTenantScope } from "./framework/ops-scope.ts";
 import { canAccessDepartment, canLockMonth, canManageRoster, hasRole, isAdminLike, isNonStaff, isValidDepartment, seesAllDepartments, canManageDepartment, isManagerLike } from "./rbac.ts";
 import { loadHolidayMap, type HolidayMap } from "./holidays.ts";
-import { getSettings } from "./notifications.ts";
+import { createNotification, getSettings } from "./notifications.ts";
 import {
   cycleBoundsForPeriod,
   DEFAULT_SALARY_CUTOFF,
@@ -128,23 +128,54 @@ export async function lockMonthPeriod(
   return { ...bounds, lockedBy: actor.uid, lockedAt };
 }
 
+export async function listMonthLocks(
+  db: SqlDatabase,
+  actor: SessionUser,
+  scope: OpsTenantScope = defaultOpsScope(),
+): Promise<Array<{ periodKey: string; cycleStart: string; cycleEnd: string; lockedBy: string; lockedAt: string }>> {
+  if (!canLockMonth(actor) && !hasRole(actor, "hr") && !isAdminLike(actor)) {
+    throw new ApiError(403, "FORBIDDEN", "Only HR, Admin, Superuser, or HM can view month locks.");
+  }
+  const rows = await sqlFromScope(db, scope).query<{ period_key: string; cycle_start: string; cycle_end: string; locked_by: string; locked_at: string }>(
+    "SELECT period_key, cycle_start, cycle_end, locked_by, locked_at FROM month_locks WHERE tenant_id = ? ORDER BY period_key DESC",
+    [scope.tenantId],
+  );
+  return rows.map((row) => ({
+    periodKey: row.period_key,
+    cycleStart: row.cycle_start,
+    cycleEnd: row.cycle_end,
+    lockedBy: row.locked_by,
+    lockedAt: row.locked_at,
+  }));
+}
+
 export async function unlockMonthPeriod(
   db: SqlDatabase,
   actor: SessionUser,
   periodKey: string,
+  reason: string,
   now = new Date(),
   scope: OpsTenantScope = defaultOpsScope(),
 ): Promise<void> {
   if (!isAdminLike(actor) && !hasRole(actor, "hr")) {
     throw new ApiError(403, "FORBIDDEN", "Only Admin, Superuser, or HR can unlock a period.");
   }
-  await sqlFromScope(db, scope).execute("DELETE FROM month_locks WHERE tenant_id = ? AND period_key = ?", [scope.tenantId, periodKey]);
+  const unlockReason = String(reason ?? "").trim();
+  if (!unlockReason) {
+    throw new ApiError(400, "UNLOCK_REASON_REQUIRED", "A non-empty unlock reason is required.");
+  }
+  const deleted = await sqlFromScope(db, scope).execute("DELETE FROM month_locks WHERE tenant_id = ? AND period_key = ?", [scope.tenantId, periodKey]);
+  if (deleted.changes < 1) {
+    console.error("month_lock.unlock_noop", scope.tenantId, periodKey, "period was not locked");
+    throw new ApiError(404, "MONTH_NOT_LOCKED", "Period " + periodKey + " is not locked.");
+  }
   await appendAuditLog(db, {
     actorId: actor.uid,
     actorRole: actor.role,
     action: "month_lock.unlock",
     entityType: "month_lock",
     entityId: periodKey,
+    details: { reason: unlockReason },
     at: now.toISOString(),
   });
 }
@@ -468,6 +499,16 @@ export async function publishRoster(
         publishedBy: actor.uid,
       },
     });
+    for (const uid of publishedUids) {
+      await createNotification(db, {
+        uid,
+        kind: "roster_published",
+        title: "Roster published",
+        body: "Your roster for " + input.yearMonth + " has been published.",
+        refType: "roster",
+        refId: input.yearMonth,
+      }, now);
+    }
   } else {
     console.error("roster.confirmed_skipped", scope.tenantId, input.yearMonth, "no roster rows published");
   }

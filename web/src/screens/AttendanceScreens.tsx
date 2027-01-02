@@ -8,7 +8,7 @@ import { apiClock, apiAdjustAttendance,
   apiGetRegisterReport,
   apiListOt,
   apiMonthLock,
-  apiMonthUnlock, apiCreateOt, apiDecideOt, apiGetEffectiveRoster, apiPublishRoster, apiSaveRosterDraft, apiSubmitEmergencyOtEnd, apiVoidOt, getApiBase, isLiveServerMode, leaveTypeToServer } from "../apiClient";
+  apiMonthUnlock, apiListMonthLocks, apiBulkAssignRoster, apiCopyLastWeekRoster, apiCreateOt, apiDecideOt, apiGetEffectiveRoster, apiPublishRoster, apiSaveRosterDraft, apiSubmitEmergencyOtEnd, apiVoidOt, getApiBase, isLiveServerMode, leaveTypeToServer } from "../apiClient";
 import { payrollMonthForDate } from "../payrollCutoff";
 
 import { DeptName, StaffProfile, displayName, shownStaffName } from "../types";
@@ -2253,6 +2253,20 @@ function MonthlyRosterTools({ sa, setSa, staff, onToast, targetId }: { sa: Staff
   const [pattern, setPattern] = useState("WWWWWRO");
   const [defDept, setDefDept] = useState<DeptName>(staff.dept);
   const [defShift, setDefShift] = useState(sa.deptDefaultShifts[staff.dept] || "08:00–17:00");
+  const deptStaff = sa.people.filter((p) => p.active !== false && p.dept === (target?.dept || staff.dept) && p.role !== "admin" && p.role !== "superuser");
+  const [selectedStaffIds, setSelectedStaffIds] = useState<string[]>(() => (targetId ? [targetId] : []));
+  const [bulkFrom, setBulkFrom] = useState(() => (sa.roster[targetId] || [])[0]?.date || klDateOffset(0));
+  const [bulkTo, setBulkTo] = useState(() => {
+    const loaded = sa.roster[targetId] || [];
+    return loaded[loaded.length - 1]?.date || klDateOffset(0);
+  });
+  const [weekdays, setWeekdays] = useState<number[]>([1, 2, 3, 4, 5, 6, 7]);
+  const [copyScope, setCopyScope] = useState<"person" | "team">("person");
+  const [targetWeekStart, setTargetWeekStart] = useState(() => {
+    const today = klDateOffset(0);
+    const dow = (new Date(today + "T00:00:00+08:00").getDay() + 6) % 7;
+    return klDateOffset(-dow);
+  });
   const days = sa.roster[targetId] || [];
   const draftCount = Object.values(sa.roster).flat().filter((d) => d.draft).length;
   const liveRoster = isLiveServerMode();
@@ -2304,24 +2318,69 @@ function MonthlyRosterTools({ sa, setSa, staff, onToast, targetId }: { sa: Staff
     return true;
   };
 
+  const isoWeekday = (date: string) => {
+    const dow = new Date(date + "T00:00:00+08:00").getDay();
+    return dow === 0 ? 7 : dow;
+  };
+
+  const selectedDates = () => {
+    const out: string[] = [];
+    if (!bulkFrom || !bulkTo || bulkFrom > bulkTo) return out;
+    let cursor = bulkFrom;
+    while (cursor <= bulkTo) {
+      if (weekdays.includes(isoWeekday(cursor))) out.push(cursor);
+      cursor = addIsoDays(cursor, 1);
+    }
+    return out;
+  };
+
   const bulkAssign = () => {
     if (!canMutate()) return;
-    if (liveRoster) {
-      const entries: Record<string, { dayType: "W" | "R" | "PH"; shiftCode?: string }> = {};
-      const code = kind === "work" ? shiftCodeFromLabel(shiftLbl) : undefined;
-      for (const d of days) {
-        if (d.kind === "leave" || d.statusCode === "NS") continue;
-        entries[d.date] = { dayType: dayTypeOf(kind), ...(code ? { shiftCode: code } : {}) };
-      }
-      void persistDraft(targetId, entries, "Bulk assigned roster days as Draft — tap Publish Roster to finalize.");
+    const uids = selectedStaffIds.filter(Boolean);
+    const dates = selectedDates();
+    if (uids.length === 0) {
+      onToast("Select at least one staff member for Bulk Assign.");
       return;
     }
-    setSa((prev) => ({
-      ...prev,
-      roster: {
-        ...prev.roster,
-        [targetId]: (prev.roster[targetId] || []).map((d) =>
-          d.kind === "leave"
+    if (dates.length === 0) {
+      onToast("Select a date range and at least one weekday for Bulk Assign.");
+      return;
+    }
+    if (liveRoster) {
+      const code = kind === "work" ? shiftCodeFromLabel(shiftLbl) : undefined;
+      void (async () => {
+        try {
+          const byMonth = new Map<string, string[]>();
+          for (const date of dates) {
+            const ym = date.slice(0, 7);
+            const bucket = byMonth.get(ym) ?? [];
+            bucket.push(date);
+            byMonth.set(ym, bucket);
+          }
+          let updated = 0;
+          for (const [yearMonth, monthDates] of byMonth.entries()) {
+            const res = await apiBulkAssignRoster({
+              uids,
+              yearMonth,
+              dates: monthDates,
+              dayType: dayTypeOf(kind),
+              ...(code ? { shiftCode: code } : {}),
+            });
+            updated += Number(res.updatedCount || 0);
+          }
+          await refreshLiveRoster();
+          onToast("Bulk assigned roster days as Draft for " + updated + " staff — tap Publish Roster to finalize.");
+        } catch (err) {
+          onToast("Could not bulk assign roster: " + (err instanceof Error ? err.message : String(err)));
+        }
+      })();
+      return;
+    }
+    setSa((prev) => {
+      const nextRoster = { ...prev.roster };
+      for (const uid of uids) {
+        nextRoster[uid] = (prev.roster[uid] || []).map((d) =>
+          d.kind === "leave" || !dates.includes(d.date)
             ? d
             : {
                 ...d,
@@ -2331,53 +2390,70 @@ function MonthlyRosterTools({ sa, setSa, staff, onToast, targetId }: { sa: Staff
                 shift: kind === "work" ? shiftLbl : kind === "rest" ? "Rest Day" : "Off",
                 draft: true,
               }
-        ),
-      },
-      auditLogs: [
-        { id: "aud-" + Date.now(), module: "Attendance", action: "Roster Bulk Assign (Draft)", detail: "Bulk assigned " + kind + " (" + shiftLbl + ") as Draft", by: staff.shortLabel, dept: staff.dept, at: nowShortTime() },
-        ...prev.auditLogs,
-      ],
-    }));
+        );
+      }
+      return {
+        ...prev,
+        roster: nextRoster,
+        auditLogs: [
+          { id: "aud-" + Date.now(), module: "Attendance", action: "Roster Bulk Assign (Draft)", detail: "Bulk assigned " + kind + " (" + shiftLbl + ") as Draft", by: staff.shortLabel, dept: staff.dept, at: nowShortTime() },
+          ...prev.auditLogs,
+        ],
+      };
+    });
     onToast("Bulk assigned roster days as Draft — tap Publish Roster to finalize.");
   };
 
   const copyLastWeek = () => {
     if (!canMutate()) return;
-    if (liveRoster) {
-      const entries: Record<string, { dayType: "W" | "R" | "PH"; shiftCode?: string }> = {};
-      days.forEach((d, idx) => {
-        if (idx < 7 || d.kind === "leave" || d.statusCode === "NS") return;
-        const src = days[idx - 7];
-        const srcKind = src.kind === "leave" ? "work" : src.kind;
-        const code = srcKind === "work" ? shiftCodeFromLabel(src.shift) : undefined;
-        entries[d.date] = { dayType: srcKind === "ph" ? "PH" : dayTypeOf(srcKind === "work" ? "work" : "rest"), ...(code ? { shiftCode: code } : {}) };
-      });
-      void persistDraft(targetId, entries, "Copied last week's shifts onto subsequent weeks as Draft.");
+    const uids = copyScope === "team" ? deptStaff.map((p) => p.id) : [targetId];
+    if (uids.length === 0) {
+      onToast("No staff selected to copy last week.");
       return;
     }
-    setSa((prev) => ({
-      ...prev,
-      roster: {
-        ...prev.roster,
-        [targetId]: (prev.roster[targetId] || []).map((d, idx, arr) => {
-          if (idx < 7 || d.kind === "leave") return d;
-          const src = arr[idx - 7];
-          return {
-            ...d,
-            publishedKind: d.publishedKind ?? d.kind,
-            publishedShift: d.publishedShift ?? d.shift,
+    if (liveRoster) {
+      void (async () => {
+        try {
+          const res = await apiCopyLastWeekRoster({ uids, targetWeekStart });
+          await refreshLiveRoster();
+          onToast("Copied last week onto " + targetWeekStart + " for " + res.copiedStaff + " staff as Draft.");
+        } catch (err) {
+          onToast("Could not copy last week: " + (err instanceof Error ? err.message : String(err)));
+        }
+      })();
+      return;
+    }
+    setSa((prev) => {
+      const nextRoster = { ...prev.roster };
+      for (const uid of uids) {
+        const list = [...(prev.roster[uid] || [])];
+        for (let i = 0; i < 7; i += 1) {
+          const targetDate = addIsoDays(targetWeekStart, i);
+          const sourceDate = addIsoDays(targetDate, -7);
+          const src = list.find((d) => d.date === sourceDate);
+          const idx = list.findIndex((d) => d.date === targetDate);
+          if (!src || idx < 0 || list[idx].kind === "leave") continue;
+          list[idx] = {
+            ...list[idx],
+            publishedKind: list[idx].publishedKind ?? list[idx].kind,
+            publishedShift: list[idx].publishedShift ?? list[idx].shift,
             kind: src.kind === "leave" ? "work" : src.kind,
-            shift: src.kind === "leave" ? target?.defaultShift || "08:00–17:00" : src.shift,
+            shift: src.kind === "leave" ? (sa.people.find((p) => p.id === uid)?.defaultShift || "08:00–17:00") : src.shift,
             draft: true,
           };
-        }),
-      },
-      auditLogs: [
-        { id: "aud-" + Date.now(), module: "Attendance", action: "Roster Copy Last Week (Draft)", detail: "Copied week 1 shifts onto subsequent weeks as Draft", by: staff.shortLabel, dept: staff.dept, at: nowShortTime() },
-        ...prev.auditLogs,
-      ],
-    }));
-    onToast("Copied last week's shifts onto subsequent weeks as Draft.");
+        }
+        nextRoster[uid] = list;
+      }
+      return {
+        ...prev,
+        roster: nextRoster,
+        auditLogs: [
+          { id: "aud-" + Date.now(), module: "Attendance", action: "Roster Copy Last Week (Draft)", detail: "Copied previous week onto " + targetWeekStart + " as Draft", by: staff.shortLabel, dept: staff.dept, at: nowShortTime() },
+          ...prev.auditLogs,
+        ],
+      };
+    });
+    onToast("Copied last week's shifts onto the selected week as Draft.");
   };
 
   const applyPattern = () => {
@@ -2499,9 +2575,62 @@ function MonthlyRosterTools({ sa, setSa, staff, onToast, targetId }: { sa: Staff
           <input className="inp" value={shiftLbl} onChange={(e) => setShiftLbl(e.target.value)} />
         </div>
       </div>
+      <div data-testid="bulk-assign-staff" style={{ marginTop: 8 }}>
+        <div className="row" style={{ marginBottom: 4 }}>
+          <label className="small" style={{ fontWeight: 700 }}>{tx("Select staff")}</label>
+          <button type="button" className="btn outline sm" data-testid="bulk-assign-select-all" onClick={() => setSelectedStaffIds(deptStaff.map((p) => p.id))}>{tx("Select All in department")}</button>
+        </div>
+        <div className="row-start" style={{ flexWrap: "wrap", gap: 6 }}>
+          {deptStaff.map((p) => (
+            <label key={p.id} className="row-start small">
+              <input
+                type="checkbox"
+                checked={selectedStaffIds.includes(p.id)}
+                onChange={(e) => setSelectedStaffIds((prev) => e.target.checked ? [...prev, p.id] : prev.filter((id) => id !== p.id))}
+              />
+              <span>{displayName(p)}</span>
+            </label>
+          ))}
+        </div>
+      </div>
+      <div className="grid-2" style={{ marginTop: 8 }}>
+        <div>
+          <label className="small" style={{ fontWeight: 700 }}>{tx("From date")}</label>
+          <input className="inp" type="date" data-testid="bulk-assign-from" value={bulkFrom} onChange={(e) => setBulkFrom(e.target.value)} />
+        </div>
+        <div>
+          <label className="small" style={{ fontWeight: 700 }}>{tx("To date")}</label>
+          <input className="inp" type="date" data-testid="bulk-assign-to" value={bulkTo} onChange={(e) => setBulkTo(e.target.value)} />
+        </div>
+      </div>
+      <div data-testid="bulk-assign-weekdays" className="row-start" style={{ marginTop: 8, flexWrap: "wrap", gap: 6 }}>
+        {([[1, "Mon"], [2, "Tue"], [3, "Wed"], [4, "Thu"], [5, "Fri"], [6, "Sat"], [7, "Sun"]] as const).map(([n, label]) => (
+          <label key={n} className="row-start small">
+            <input
+              type="checkbox"
+              checked={weekdays.includes(n)}
+              onChange={(e) => setWeekdays((prev) => e.target.checked ? [...prev, n] : prev.filter((d) => d !== n))}
+            />
+            <span>{tx(label)}</span>
+          </label>
+        ))}
+      </div>
+      <div className="grid-2" style={{ marginTop: 8 }}>
+        <div>
+          <label className="small" style={{ fontWeight: 700 }}>{tx("Copy for")}</label>
+          <select className="sel" data-testid="copy-last-week-scope" value={copyScope} onChange={(e) => setCopyScope(e.target.value as "person" | "team")}>
+            <option value="person">{tx("Selected person")}</option>
+            <option value="team">{tx("Entire department team")}</option>
+          </select>
+        </div>
+        <div>
+          <label className="small" style={{ fontWeight: 700 }}>{tx("Target week")}</label>
+          <input className="inp" type="date" data-testid="copy-last-week-start" value={targetWeekStart} onChange={(e) => setTargetWeekStart(e.target.value)} />
+        </div>
+      </div>
       <div className="row-start" style={{ marginTop: 8, gap: 6, flexWrap: "wrap" }}>
-        <button className="btn blue sm" onClick={bulkAssign}>{tx("Bulk Assign")}</button>
-        <button className="btn outline sm" onClick={copyLastWeek}>{tx("Copy Last Week")}</button>
+        <button className="btn blue sm" data-testid="bulk-assign-submit" onClick={bulkAssign}>{tx("Bulk Assign")}</button>
+        <button className="btn outline sm" data-testid="copy-last-week-submit" onClick={copyLastWeek}>{tx("Copy Last Week")}</button>
       </div>
       <div className="grid-2" style={{ marginTop: 10 }}>
         <div>
@@ -2554,7 +2683,11 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
   }, [lockedToDept, ownDept, staff.role]);
   const activeDept = lockedToDept ? ownDept : deptFilter;
   const deptChoices = lockedToDept ? [ownDept] : ["All", "Housekeeping", "Front Office", "Maintenance", "Admin & Finance"];
-  const rows = sa.people.filter((p) => (p.role === "admin" && staff.role !== "admin" ? false : activeDept === "All" || p.dept === activeDept));
+  const canSeeFlaggedFilter = isHod || isHm || staff.role === "hr" || isAdminLikeRole(staff.role);
+  const [flaggedOnly, setFlaggedOnly] = useState(false);
+  const [lockPeriodKey, setLockPeriodKey] = useState(() => payrollMonthForDate(isLiveServerMode() ? klDateOffset(0) : "2026-12-20", sa.salaryCutoff).key);
+  const [unlockReason, setUnlockReason] = useState("");
+  const rows = sa.people.filter((p) => (p.role === "admin" && staff.role !== "admin" ? false : activeDept === "All" || p.dept === activeDept)).filter((p) => !flaggedOnly || p.gpsFlagged || p.reviewRequired);
   const overdueMin = sa.v33Policy.overdueMinutes;
   const isOverdue = (p: AttPerson) => {
     if (!p.clockIn || p.clockOut || p.shiftType !== "day") return false;
@@ -2668,11 +2801,15 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
 
   const toggleMonthLock = async () => {
     if (!isHm && staff.role !== "hr" && !isAdminLikeRole(staff.role)) return;
-    const periodKey = (sa.monthLock.periodEnd || sa.monthLock.periodStart || klDateOffset(0)).slice(0, 7);
+    const periodKey = lockPeriodKey || (sa.monthLock.periodEnd || sa.monthLock.periodStart || klDateOffset(0)).slice(0, 7);
+    if (sa.monthLock.locked && !unlockReason.trim()) {
+      onToast("Unlock reason is required.");
+      return;
+    }
     if (isLiveServerMode()) {
       try {
         if (sa.monthLock.locked) {
-          await apiMonthUnlock(periodKey);
+          await apiMonthUnlock(periodKey, unlockReason.trim());
         } else {
           await apiMonthLock(periodKey, sa.monthLock.period);
         }
@@ -2725,6 +2862,23 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
             </div>
             {(isHm || staff.role === "hr" || isAdminLikeRole(staff.role)) && (
               <div className="row-start" style={{ flexWrap: "wrap", gap: 6 }}>
+                {(staff.role === "hr" || isAdminLikeRole(staff.role)) && (
+                  <input className="inp" type="month" data-testid="month-lock-period" value={lockPeriodKey} onChange={(e) => {
+                    const next = e.target.value;
+                    setLockPeriodKey(next);
+                    if (!isLiveServerMode()) return;
+                    void apiListMonthLocks().then((res) => {
+                      const hit = (res.locks || []).find((l) => l.periodKey === next);
+                      setSa((prev) => ({ ...prev, monthLock: { ...prev.monthLock, locked: Boolean(hit), period: next, lockedBy: hit?.lockedBy, lockedAt: hit?.lockedAt } }));
+                    }).catch((err) => {
+                      console.error("month_lock.list_failed", err instanceof Error ? err.message : String(err));
+                      onToast(err instanceof Error ? err.message : "Could not load month locks.");
+                    });
+                  }} />
+                )}
+                {sa.monthLock.locked && (
+                  <input className="inp" data-testid="month-unlock-reason" placeholder={tx("Unlock reason")} value={unlockReason} onChange={(e) => setUnlockReason(e.target.value)} />
+                )}
                 <button
                   className="btn outline sm"
                   disabled={sa.monthLock.locked}
@@ -2774,6 +2928,9 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
             {deptChoices.map((d) => (
               <button key={d} className={"btn sm " + (activeDept === d ? "blue" : "grey")} onClick={() => setDeptFilter(d)}>{d}</button>
             ))}
+            {mode === "register" && canSeeFlaggedFilter && (
+              <button type="button" className={"btn sm " + (flaggedOnly ? "amber" : "grey")} data-testid="flagged-punches-only" onClick={() => setFlaggedOnly((v) => !v)}>{tx("Flagged punches only")}</button>
+            )}
           </div>
         </div>
         <div className="tbl-wrap">
@@ -2803,6 +2960,7 @@ function LiveAndRegisterTab({ sa, setSa, staff, onToast, mode }: P & { mode: "li
                       </span>
                       {p.earlyOutMin ? <span className="pill p-purple" style={{ marginLeft: 4 }}>{tx("Early-Out")} {p.earlyOutMin}m</span> : null}
                       {mode === "live" && isOverdue(p) ? <span className="pill p-red" style={{ marginLeft: 4 }}>{tx("Overdue (>")}{overdueMin}m)</span> : null}
+                      {mode === "live" && (p.gpsFlagged || p.reviewRequired) ? <span className="pill p-amber" data-testid={"check-punch-" + p.id} style={{ marginLeft: 4 }}>{tx("Check punch")}</span> : null}
                     </td>
                     {mode === "register" && canEdit && (
                       <td>

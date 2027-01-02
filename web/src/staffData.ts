@@ -150,6 +150,8 @@ export interface AttPerson {
   autoBreakMin: number; // X1: auto shift break, no manual break button
   status: "Present" | "Late" | "Absent" | "Off" | "Leave" | "Emergency Leave" | "Not in yet";
   lateMin?: number;
+  gpsFlagged?: boolean;
+  reviewRequired?: boolean;
   alEntitlement?: number;
   alCarryForward?: number | null;
   alCarryForwardYear?: number | null;
@@ -543,6 +545,7 @@ export interface AnnouncementItem {
   dept?: DeptName | "All";
   at: string;
   ackBy: string[];
+  senderUid?: string;
 }
 
 export interface StaffInvite {
@@ -566,6 +569,8 @@ export interface ClockFailureEntry {
   at: string;
   reason: string;
   accuracyM?: number;
+  action?: string;
+  distanceM?: number;
 }
 
 export interface V33PolicySettings {
@@ -985,6 +990,7 @@ export interface StaffAppState {
   laborLawLeave?: LaborLawEntitlements;
   viewerCanActAsHm?: boolean;
   hodAwayUids?: string[];
+  birthdayAnnouncementsEnabled?: boolean;
   /** Live mode: the signed-in staff member's consolidated AL split. */
   myLeaveSplit?: { uid: string; year: number; currentYear: number; carryForward: number };
   leaveAdminDemo?: import("./leaveAdmin").DemoLeaveAdmin;

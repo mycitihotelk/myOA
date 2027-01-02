@@ -40,6 +40,7 @@ import { confirmCarryForward, decideCarryForward, decideLeaveDeletion, getLeaveA
 import { LABOR_LAW_LEAVE_KEY } from "./labor-law-leave.ts";
 import {
   acknowledgeAnnouncement,
+  deleteAnnouncement,
   getSettings,
   listAnnouncements,
   listMyNotifications,
@@ -107,6 +108,7 @@ import {
   deactivateShiftWithReassignment,
   listShiftAffectedStaff,
   listShifts,
+  listMonthLocks,
   lockMonthPeriod,
   publishRoster,
   saveRosterDraft,
@@ -623,13 +625,27 @@ export async function handleRequest(
         defaultShiftCode: String(body.defaultShiftCode ?? body.default_shift_code ?? ""),
       }, now, opsScope));
     }
+    if (method === "GET" && path === "/api/month-locks") {
+      return json(request, { locks: await listMonthLocks(db, actor, opsScope) });
+    }
     if (method === "POST" && path === "/api/month-locks") {
       const body = await readJson<{ periodKey: string }>(request);
       return json(request, await lockMonthPeriod(db, actor, body.periodKey, now, opsScope));
     }
     const unlockMatch = /^\/api\/month-locks\/([^/]+)$/.exec(path);
     if (method === "DELETE" && unlockMatch) {
-      await unlockMonthPeriod(db, actor, decodeURIComponent(unlockMatch[1]), now, opsScope);
+      let reason = url.searchParams.get("reason") ?? "";
+      if (request.headers.get("content-type")?.includes("application/json")) {
+        try {
+          const body = await readJson<{ reason?: string }>(request);
+          if (typeof body.reason === "string") reason = body.reason;
+        } catch (err) {
+          console.error("month_lock.unlock_body_unreadable", err instanceof Error ? err.message : String(err));
+        }
+      } else {
+        console.error("month_lock.unlock_no_json_body", decodeURIComponent(unlockMatch[1]));
+      }
+      await unlockMonthPeriod(db, actor, decodeURIComponent(unlockMatch[1]), reason, now, opsScope);
       return json(request, { ok: true });
     }
 
@@ -1078,6 +1094,10 @@ export async function handleRequest(
     const annAckMatch = /^\/api\/announcements\/([^/]+)\/ack$/.exec(path);
     if (method === "POST" && annAckMatch) {
       return json(request, await acknowledgeAnnouncement(db, actor, decodeURIComponent(annAckMatch[1]), now));
+    }
+    const annDeleteMatch = /^\/api\/announcements\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && annDeleteMatch) {
+      return json(request, await deleteAnnouncement(db, actor, decodeURIComponent(annDeleteMatch[1]), now));
     }
     if (method === "GET" && path === "/api/settings") {
       const settings = await getSettings(db);

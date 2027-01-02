@@ -1108,6 +1108,7 @@ html, body, #root { margin: 0; width: 100%; min-height: 100dvh; max-width: 100vw
   .duty-cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; width: 100%; }
   .duty-cal-dow { text-align: center; font-size: 11px; font-weight: 800; color: #475569; padding: 4px 0; }
   .duty-cal-day { min-height: 50px; min-width: 0; padding: 6px 2px; border-radius: 8px; display: flex; flex-direction: column; gap: 5px; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; line-height: 1.1; background: #f1f5f9; color: #334155; }
+  button.duty-cal-day { width: 100%; cursor: pointer; font: inherit; }
   .duty-cal-time { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; line-height: 1.1; font-weight: 600; }
   .duty-cal-day.empty { background: transparent; }
   .duty-cal-day.on-duty { background: #dbeafe; color: #1e3a8a; border: 1px solid #60a5fa; }

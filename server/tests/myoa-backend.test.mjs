@@ -389,7 +389,7 @@ await runTest("06. Shifts, Draft vs Published Rosters, Bulk Assign, Copy Last We
     () => recordClockPunch(db, staffSiti, { action: "in", geo: { lat: HOTEL_LAT, lng: HOTEL_LNG, accuracyM: 10 } }, BASE_TIME),
     (e) => e.status === 423 && e.code === "MONTH_LOCKED",
   );
-  await unlockMonthPeriod(db, hrUser, "2026-12", BASE_TIME);
+  await unlockMonthPeriod(db, hrUser, "2026-12", "Payroll correction", BASE_TIME);
 });
 
 await runTest("07. Clock Engine: 120m geofence, fake-GPS + clock_failures, 10-min late grace, overnight clock-out, auto-close, manual edit", async () => {

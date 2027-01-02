@@ -36,6 +36,65 @@ interface Props {
   onToast: (m: string) => void;
 }
 
+function performanceClockHhMm(raw?: string): string {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  const ampm = text.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+  if (ampm) {
+    let hour = Number(ampm[1]);
+    const suffix = ampm[3].toUpperCase();
+    if (suffix === "PM" && hour < 12) hour += 12;
+    if (suffix === "AM" && hour === 12) hour = 0;
+    return String(hour).padStart(2, "0") + ":" + ampm[2];
+  }
+  const hhmm = text.match(/(\d{2}):(\d{2})/);
+  return hhmm ? hhmm[1] + ":" + hhmm[2] : text;
+}
+
+function performanceDayView(
+  day: StaffAppState["roster"][string][number],
+  me: StaffAppState["people"][number],
+  sa: StaffAppState,
+  today: string,
+): { status: string; statusLabel: string; pillClass: string; clockIn: string; clockOut: string; lateMin: number; punchLabel: string } {
+  const rec = (sa.dailyLedger || []).find((r) => r.staffId === me.id && r.date === day.date);
+  const clockIn = performanceClockHhMm(day.date === today ? (me.clockIn || rec?.clockIn) : rec?.clockIn);
+  const clockOut = performanceClockHhMm(day.date === today ? (me.clockIn ? me.clockOut : rec?.clockOut) : rec?.clockOut);
+  const lateMin = day.date === today ? Number(me.lateMin || rec?.lateMin || 0) : Number(rec?.lateMin || 0);
+  const earlyOutMin = day.date === today ? Number(me.earlyOutMin || rec?.earlyOutMin || 0) : Number(rec?.earlyOutMin || 0);
+  const punchLabel = clockIn
+    ? (clockOut ? tx("In") + " " + clockIn + " · " + tx("Out") + " " + clockOut : tx("In") + " " + clockIn + " · " + tx("On shift"))
+    : "";
+  if (day.date > today) {
+    return { status: "Upcoming", statusLabel: tx("Upcoming"), pillClass: "p-grey", clockIn, clockOut, lateMin, punchLabel: "" };
+  }
+  if ((me.attendanceStartsFrom && day.date < me.attendanceStartsFrom) || day.statusCode === "NS") {
+    return { status: "NS", statusLabel: "NS", pillClass: "p-grey", clockIn, clockOut, lateMin, punchLabel };
+  }
+  if (day.kind === "leave" || rec?.status === "Leave") {
+    return { status: "Leave", statusLabel: tx("Leave"), pillClass: "p-blue", clockIn, clockOut, lateMin, punchLabel };
+  }
+  if (day.kind === "off" || rec?.status === "Off") {
+    return { status: "Off", statusLabel: tx("Off"), pillClass: "p-grey", clockIn, clockOut, lateMin, punchLabel };
+  }
+  if (day.kind === "rest" || rec?.status === "Rest") {
+    return { status: "Rest", statusLabel: tx("Rest"), pillClass: "p-grey", clockIn, clockOut, lateMin, punchLabel };
+  }
+  if (rec?.status === "Absent" || (day.date < today && day.kind === "work" && !clockIn) || (day.date === today && me.status === "Absent")) {
+    return { status: "Absent", statusLabel: tx("Absent"), pillClass: "p-red", clockIn, clockOut, lateMin, punchLabel };
+  }
+  if (lateMin > 0 || rec?.status === "Late" || (day.date === today && me.status === "Late")) {
+    return { status: "Late", statusLabel: tx("Late") + (lateMin > 0 ? " +" + lateMin + "m" : ""), pillClass: "p-amber", clockIn, clockOut, lateMin, punchLabel };
+  }
+  if (earlyOutMin > 0) {
+    return { status: "Early-Out", statusLabel: tx("Early-Out"), pillClass: "p-amber", clockIn, clockOut, lateMin, punchLabel };
+  }
+  if (clockIn) {
+    return { status: "On Time", statusLabel: tx("On Time"), pillClass: "p-green", clockIn, clockOut, lateMin, punchLabel };
+  }
+  return { status: day.kind === "work" ? "On Time" : day.kind, statusLabel: day.kind === "work" ? tx("On Time") : day.kind, pillClass: day.kind === "work" ? "p-green" : "p-grey", clockIn, clockOut, lateMin, punchLabel };
+}
+
 export function MyPerformanceCard({ sa, staff, setSa, onToast }: { sa: StaffAppState; staff: StaffProfile; setSa?: React.Dispatch<React.SetStateAction<StaffAppState>>; onToast?: (m: string) => void }) {
   const livePerf = isLiveServerMode();
   const meId = livePerf && staff.id ? staff.id : staffIdForRole(staff.role);
@@ -59,8 +118,18 @@ export function MyPerformanceCard({ sa, staff, setSa, onToast }: { sa: StaffAppS
             date: String(r.work_date || ""),
             clockIn: r.clock_in_time ? String(r.clock_in_time) : undefined,
             clockOut: r.clock_out_time ? String(r.clock_out_time) : undefined,
-            status: (Number(r.late_minutes || 0) > 0 ? "Late" : r.clock_in_time ? "Present" : "Absent") as "Present" | "Late" | "Absent",
+            status: (String(r.day_type || "") === "AL" || String(r.day_type || "") === "MC" || String(r.day_type || "") === "EL" || String(r.leave_type || "")
+              ? "Leave"
+              : String(r.day_type || "") === "R"
+                ? "Rest"
+                : Number(r.late_minutes || 0) > 0
+                  ? "Late"
+                  : r.clock_in_time
+                    ? "Present"
+                    : "Absent") as "Present" | "Late" | "Absent" | "Leave" | "Rest",
             lateMin: Number(r.late_minutes || 0),
+            earlyOutMin: Number(r.early_out_minutes || 0),
+            leaveType: r.leave_type ? String(r.leave_type) as StaffAppState["dailyLedger"][number]["leaveType"] : undefined,
             workedMin: Math.round(Number(r.normal_shift_hours || 0) * 60),
             autoBreakMin: 60,
           })),
@@ -118,7 +187,11 @@ export function MyPerformanceCard({ sa, staff, setSa, onToast }: { sa: StaffAppS
           setPeriodKey(m === 12 ? (y + 1) + "-01" : y + "-" + String(m + 1).padStart(2, "0"));
         }}>{tx("Next")}</button>
         <button className="btn outline sm" data-testid="performance-xlsx" onClick={() => {
-          downloadXlsx("my-performance-" + periodKey + ".xlsx", [{ name: "Performance", rows: [["Date", "Status", "ClockIn", "ClockOut", "LateMin"], ...(sa.dailyLedger || []).filter((r) => r.staffId === meId).map((r) => [r.date, r.status, r.clockIn || "", r.clockOut || "", r.lateMin || 0])] }]);
+          const rows = myRoster.map((d) => {
+            const view = performanceDayView(d, me, sa, perfToday);
+            return [d.date, view.status, view.clockIn, view.clockOut, view.lateMin];
+          });
+          downloadXlsx("my-performance-" + periodKey + ".xlsx", [{ name: "Performance", rows: [["Date", "Status", "Clock In", "Clock Out", "LateMin"], ...rows] }]);
         }}>{tx("Download Excel (.xlsx)")}</button>
         <button className="btn outline sm" data-testid="performance-pdf" onClick={() => {
           printHtmlDocument(tx("My Performance"), "<h1>" + tx("My Performance") + "</h1><p>" + periodKey + "</p><p>" + onTimePct + "%</p>");
@@ -143,14 +216,12 @@ export function MyPerformanceCard({ sa, staff, setSa, onToast }: { sa: StaffAppS
           <div className="small" style={{ marginTop: 6 }}>{tx("Exact period attendance breakdown (")}{myRoster.length} {tx("roster days).")}</div>
         </div>
       </div>
-      {myRoster.slice(0, 14).map((d) => {
-        const isNs = !!(me.attendanceStartsFrom && d.date < me.attendanceStartsFrom);
-        const isPh = isStaffPublicHoliday(me, d.date, sa).isPh;
-        const badge = isNs ? "NS" : isPh ? (SHOW_PUBLIC_HOLIDAYS_UI ? "PH" : "off") : d.kind;
+      {myRoster.map((d) => {
+        const view = performanceDayView(d, me, sa, perfToday);
         return (
-          <div key={d.date} className="row" style={{ padding: "5px 0", borderBottom: "1px solid #e2e8f0" }}>
-            <span className="small"><strong>{d.label}</strong> ({d.date}) · {rosterShiftDisplay(d.kind, d.shift)}</span>
-            <span className={"pill " + (badge === "work" ? "p-green" : badge === "PH" ? "p-purple" : badge === "leave" ? "p-amber" : "p-grey")}>{badge}</span>
+          <div key={d.date} className="row" data-testid={"performance-day-" + d.date} style={{ padding: "5px 0", borderBottom: "1px solid #e2e8f0" }}>
+            <span className="small"><strong>{d.label}</strong> ({d.date}) · {rosterShiftDisplay(d.kind, d.shift)}{view.punchLabel ? " · " + view.punchLabel : ""}</span>
+            <span className={"pill " + view.pillClass} data-testid={"performance-status-" + d.date}>{view.statusLabel}</span>
           </div>
         );
       })}
